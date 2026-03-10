@@ -1,6 +1,40 @@
-numpy>=1.21.0
-opencv-python>=4.5.0
-tensorflow>=2.8.0
-scikit-learn>=1.0.0
-tqdm>=4.60.0
-scikit-image>=0.20.0
+# ─────────────────────────────────────────────────────────────────────────────
+# Rock Segmentation Analyzer — requirements
+# Python 3.11 or 3.12 recommended (tested on 3.13)
+#
+# GPU install (CUDA 12.4):
+#   pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 \
+#       --index-url https://download.pytorch.org/whl/cu124
+#   pip install -r requirements.txt
+#
+# CPU-only install:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+#   pip install -r requirements.txt
+# ─────────────────────────────────────────────────────────────────────────────
+
+# deep learning
+cellpose>=4.0.8
+segment-anything>=1.0
+
+# image processing
+scikit-image>=0.26.0
+opencv-python-headless>=4.10.0
+scipy>=1.13.0
+imagecodecs>=2024.1.1
+tifffile>=2024.1.1
+pillow>=10.0.0
+
+# data / numerics
+numpy>=1.26.0
+pandas>=2.1.0
+natsort>=8.4.0
+fastremap>=1.14.0
+roifile>=2024.1.1
+fill-voids>=2.0.0
+tqdm>=4.66.0
+
+# plotting
+matplotlib>=3.8.0
+PySide6>=6.7.0
+
+# (torch + torchvision installed separately — see header above)
