@@ -1,0 +1,67 @@
+{
+  "epochs": 8,
+  "batch_size": 32,
+  "learning_rate": 0.001,
+  "device": "cuda",
+  "num_classes": 3,
+  "classes": [
+    "crystal",
+    "lithic",
+    "pumice"
+  ],
+  "num_samples_total": 88,
+  "num_samples_train": 71,
+  "num_samples_val": 17,
+  "best_val_acc": 0.7647058823529411,
+  "history": [
+    {
+      "epoch": 1,
+      "train_loss": 0.7268013819842272,
+      "train_acc": 0.6056338028169014,
+      "val_acc": 0.23529411764705882
+    },
+    {
+      "epoch": 2,
+      "train_loss": 0.3029275813572843,
+      "train_acc": 0.8873239436619719,
+      "val_acc": 0.5882352941176471
+    },
+    {
+      "epoch": 3,
+      "train_loss": 0.16937760316150288,
+      "train_acc": 0.9436619718309859,
+      "val_acc": 0.5882352941176471
+    },
+    {
+      "epoch": 4,
+      "train_loss": 0.16628179390927855,
+      "train_acc": 0.9436619718309859,
+      "val_acc": 0.7058823529411765
+    },
+    {
+      "epoch": 5,
+      "train_loss": 0.35106243885738747,
+      "train_acc": 0.8873239436619719,
+      "val_acc": 0.7647058823529411
+    },
+    {
+      "epoch": 6,
+      "train_loss": 0.11804720434084745,
+      "train_acc": 0.971830985915493,
+      "val_acc": 0.7647058823529411
+    },
+    {
+      "epoch": 7,
+      "train_loss": 0.43806195049218727,
+      "train_acc": 0.8309859154929577,
+      "val_acc": 0.5882352941176471
+    },
+    {
+      "epoch": 8,
+      "train_loss": 0.09977219558097947,
+      "train_acc": 0.971830985915493,
+      "val_acc": 0.5294117647058824
+    }
+  ],
+  "checkpoint": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\runs\\run_20260311_200828\\best_model.pt"
+}

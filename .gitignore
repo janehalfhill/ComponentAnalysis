@@ -1,0 +1,4 @@
+# Local MinIO config and secrets (never commit credentials)
+config/minio.local.json
+secrets/
+

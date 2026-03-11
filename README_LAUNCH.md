@@ -1,11 +1,11 @@
-# Launch README (Copy/Paste Commands)
+# Launch README (Windows PowerShell)
 
-Use these commands in **Windows PowerShell**.
+Use these commands in **Windows PowerShell** on a fresh PC.
 
 ## 1) Go to project folder
 
 ```powershell
-cd C:\Python\ComponentryAnalysis
+cd C:\Python\ComponentAnalysis
 ```
 
 ## 2) Create virtual environment
@@ -52,23 +52,118 @@ pip install torch==2.6.0+cu124 torchvision==0.21.0+cu124 --index-url https://dow
 pip install -r requirements.txt
 ```
 
-## 8) Launch the app (UI)
+This installs the Python packages the app needs, including:
+
+- `PySide6`
+- `cellpose`
+- `minio`
+
+## 8) Set up MinIO config
+
+Copy the example config:
+
+```powershell
+Copy-Item .\config\minio.local.example.json .\config\minio.local.json
+```
+
+Then edit `config\minio.local.json` and fill in the real values for:
+
+- `endpoint`
+- `access_key`
+- `secret_key`
+- `bucket_name`
+
+For local MinIO on the same PC, a typical config looks like:
+
+```json
+{
+  "endpoint": "127.0.0.1:9000",
+  "access_key": "geo_user",
+  "secret_key": "Segmentation!42",
+  "bucket_name": "componentry-dataset",
+  "secure": false,
+  "region": null
+}
+```
+
+## 9) Install MinIO server (if not already installed)
+
+The app auto-starts MinIO by launching:
+
+```powershell
+C:\Windows\System32\minio.exe
+```
+
+If that file does not exist, download and install it automatically:
+
+```powershell
+# Download latest MinIO for Windows
+$minioUrl = "https://dl.min.io/server/minio/release/windows-amd64/minio.exe"
+$targetPath = "C:\Windows\System32\minio.exe"
+
+# Check if already exists
+if (-not (Test-Path $targetPath)) {
+    Write-Host "Downloading MinIO server..." -ForegroundColor Green
+    Invoke-WebRequest -Uri $minioUrl -OutFile $targetPath
+    Write-Host "MinIO installed to $targetPath" -ForegroundColor Green
+} else {
+    Write-Host "MinIO already exists at $targetPath" -ForegroundColor Yellow
+}
+```
+
+**Note:** You may need Administrator privileges to write to `C:\Windows\System32\`. If the download fails, run PowerShell as Administrator.
+
+**Alternative location:** If you prefer a different location, download to a custom path and set this before launching the app:
+
+```powershell
+# Download to custom location
+$customPath = "C:\Tools\minio.exe"
+Invoke-WebRequest -Uri $minioUrl -OutFile $customPath
+$env:MINIO_EXE_PATH = $customPath
+```
+
+## 10) Launch the app
+
+Use the repo-root entrypoint:
 
 ```powershell
 python .\rock_image_visualizer.py --ui
 ```
 
-## 9) Optional: launch the app from the `app` folder entry file
+## 11) What should happen on launch
+
+When `config\minio.local.json` is valid, the app now:
+
+- starts local MinIO automatically if needed
+- opens the MinIO browser UI automatically
+- connects uploads to the configured bucket
+- uploads ML backend shared artifacts during training/classification flows
+
+Training artifacts are uploaded under:
+
+- `images/__ml_backend/latest_run.json`
+- `images/__ml_backend/best_model.pt`
+
+## 12) Next-time quick start
 
 ```powershell
-python .\app\rock_image_visualizer.py --ui
-```
-
-## 10) Next-time quick start (after first install)
-
-```powershell
-cd C:\Python\ComponentryAnalysis
+cd C:\Python\ComponentAnalysis
 Set-ExecutionPolicy -Scope Process -ExecutionPolicy Bypass
 .\.venv\Scripts\Activate.ps1
 python .\rock_image_visualizer.py --ui
+```
+
+## Optional overrides
+
+These are optional and should normally not be needed on a user PC:
+
+```powershell
+$env:ROCK_MINIO_AUTOSTART="true"
+$env:ROCK_MINIO_OPEN_BROWSER="true"
+$env:ROCK_MINIO_BACKFILL_ON_LAUNCH="true"
+$env:ROCK_MINIO_BACKFILL_MAX_FILES="250"
+
+# Optional path overrides
+# $env:MINIO_EXE_PATH="C:\Windows\System32\minio.exe"
+# $env:MINIO_DATA_DIR="C:\minio-data"
 ```

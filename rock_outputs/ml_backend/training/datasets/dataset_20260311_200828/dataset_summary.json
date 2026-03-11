@@ -1,0 +1,19 @@
+{
+  "classification_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\classification",
+  "dataset_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\datasets\\dataset_20260311_200828",
+  "dataset_images_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\datasets\\dataset_20260311_200828\\images",
+  "classification_files_used": 1,
+  "classification_files_skipped": 0,
+  "total_samples": 88,
+  "classes": [
+    "crystal",
+    "lithic",
+    "pumice"
+  ],
+  "counts_by_class": {
+    "crystal": 47,
+    "pumice": 29,
+    "lithic": 12
+  },
+  "image_size": 128
+}

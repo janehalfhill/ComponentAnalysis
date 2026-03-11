@@ -1,0 +1,93 @@
+{
+  "ml_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend",
+  "classification_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\classification",
+  "dataset_dir": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\datasets\\dataset_20260311_211344",
+  "run_dir": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\runs\\run_20260311_211344",
+  "dataset_summary": {
+    "classification_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\classification",
+    "dataset_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\datasets\\dataset_20260311_211344",
+    "dataset_images_root": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\datasets\\dataset_20260311_211344\\images",
+    "classification_files_used": 1,
+    "classification_files_skipped": 0,
+    "total_samples": 88,
+    "classes": [
+      "crystal",
+      "lithic",
+      "pumice"
+    ],
+    "counts_by_class": {
+      "crystal": 47,
+      "pumice": 29,
+      "lithic": 12
+    },
+    "image_size": 128
+  },
+  "metrics": {
+    "epochs": 8,
+    "batch_size": 32,
+    "learning_rate": 0.001,
+    "device": "cuda",
+    "num_classes": 3,
+    "classes": [
+      "crystal",
+      "lithic",
+      "pumice"
+    ],
+    "num_samples_total": 88,
+    "num_samples_train": 71,
+    "num_samples_val": 17,
+    "best_val_acc": 0.6470588235294118,
+    "history": [
+      {
+        "epoch": 1,
+        "train_loss": 1.06102802551968,
+        "train_acc": 0.49295774647887325,
+        "val_acc": 0.5882352941176471
+      },
+      {
+        "epoch": 2,
+        "train_loss": 0.9877887628447841,
+        "train_acc": 0.6338028169014085,
+        "val_acc": 0.5882352941176471
+      },
+      {
+        "epoch": 3,
+        "train_loss": 0.48533305567754825,
+        "train_acc": 0.8169014084507042,
+        "val_acc": 0.5294117647058824
+      },
+      {
+        "epoch": 4,
+        "train_loss": 0.46799986966898743,
+        "train_acc": 0.8309859154929577,
+        "val_acc": 0.5882352941176471
+      },
+      {
+        "epoch": 5,
+        "train_loss": 0.411314113878868,
+        "train_acc": 0.8169014084507042,
+        "val_acc": 0.6470588235294118
+      },
+      {
+        "epoch": 6,
+        "train_loss": 0.24990255710944323,
+        "train_acc": 0.9014084507042254,
+        "val_acc": 0.6470588235294118
+      },
+      {
+        "epoch": 7,
+        "train_loss": 0.2383251924749831,
+        "train_acc": 0.9154929577464789,
+        "val_acc": 0.6470588235294118
+      },
+      {
+        "epoch": 8,
+        "train_loss": 0.2555361885420034,
+        "train_acc": 0.8873239436619719,
+        "val_acc": 0.6470588235294118
+      }
+    ],
+    "checkpoint": "C:\\Python\\ComponentAnalysis\\rock_outputs\\ml_backend\\training\\runs\\run_20260311_211344\\best_model.pt"
+  },
+  "timestamp": "20260311_211344"
+}

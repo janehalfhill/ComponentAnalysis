@@ -82,3 +82,87 @@ For each sample in `rock_outputs/<sample_id>/`, the pipeline stores:
 - Avoid changing the geologist class folder names unless you also migrate existing labeled sets.
 - `build_geologist_dataset.py` currently recreates `geology_dataset/unlabeled/` on each run.
 - Prefer backward-compatible changes to output file naming because downstream review steps rely on it.
+
+## MinIO Storage Integration (Draft)
+
+Automatic mode (recommended):
+
+1. Copy `config/minio.local.example.json` to `config/minio.local.json`
+2. Fill in endpoint/keys/bucket
+3. Run the app normally; it auto-detects `config/minio.local.json` and enables MinIO sync
+
+`config/minio.local.json` is git-ignored.
+
+Alternative env var mode:
+
+```powershell
+$env:MINIO_ENDPOINT="127.0.0.1:9000"
+$env:MINIO_ACCESS_KEY="minioadmin"
+$env:MINIO_SECRET_KEY="minioadmin"
+$env:MINIO_BUCKET="rock-segmentation"
+$env:MINIO_SECURE="false"
+$env:ROCK_MINIO_ENABLED="true"
+$env:ROCK_MODEL_VERSION="baseline-v1"
+# Optional DB sink:
+# $env:ROCK_METADATA_POSTGRES_DSN="postgresql://user:pass@localhost:5432/rocks"
+# Optional local metadata fallback file:
+# $env:ROCK_METADATA_JSONL="C:\Python\ComponentAnalysis\rock_outputs\ml_backend\metadata_events.jsonl"
+```
+
+Safer secret option (instead of plain key env vars):
+
+```powershell
+$env:MINIO_ACCESS_KEY_FILE="C:\Python\ComponentAnalysis\secrets\minio_access_key.txt"
+$env:MINIO_SECRET_KEY_FILE="C:\Python\ComponentAnalysis\secrets\minio_secret_key.txt"
+```
+
+Those `*_FILE` vars are supported by `minio_storage.py`.
+
+Example integration pattern for `build_geologist_dataset.py`:
+
+```python
+from pathlib import Path
+import psycopg
+from minio_storage import (
+    MinIOStorage,
+    MinIOStorageError,
+    build_metadata_record,
+    load_minio_config,
+)
+
+storage = MinIOStorage(load_minio_config())
+
+with psycopg.connect("postgresql://user:pass@localhost:5432/rocks") as conn:
+    with conn.cursor() as cur:
+        # imagine this loop runs where your sample artifacts are generated
+        sample_id = "SF1_U1_L6_1_500mic_100xmag"
+        crop_path = Path("geology_dataset/unlabeled") / sample_id / "grain_0001_n0001.png"
+
+        try:
+            object_path = storage.upload_file(
+                local_path=crop_path,
+                sample_id=sample_id,
+                category="crops",
+            )
+        except MinIOStorageError as exc:
+            # Backward compatible fallback: keep local file output even if MinIO fails
+            print(f"MinIO upload failed, local file retained: {exc}")
+        else:
+            row = build_metadata_record(
+                sample_id=sample_id,
+                category="crops",
+                object_path=object_path,
+                segment_id=1,
+                user_label=None,
+                model_version="untrained",
+            )
+            cur.execute(
+                '''
+                INSERT INTO rock_artifacts
+                    (sample_id, category, object_path, segment_id, user_label, model_version, created_at)
+                VALUES
+                    (%(sample_id)s, %(category)s, %(object_path)s, %(segment_id)s, %(user_label)s, %(model_version)s, %(created_at)s)
+                ''',
+                row,
+            )
+```

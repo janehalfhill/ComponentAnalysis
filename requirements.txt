@@ -27,6 +27,7 @@ pillow>=10.0.0
 # data / numerics
 numpy>=1.26.0
 pandas>=2.1.0
+minio>=7.2.7
 natsort>=8.4.0
 fastremap>=1.14.0
 roifile>=2024.1.1

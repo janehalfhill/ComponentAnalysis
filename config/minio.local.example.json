@@ -1,0 +1,8 @@
+{
+  "endpoint": "127.0.0.1:9000",
+  "access_key": "replace-me",
+  "secret_key": "replace-me",
+  "bucket_name": "rock-segmentation",
+  "secure": false,
+  "region": null
+}

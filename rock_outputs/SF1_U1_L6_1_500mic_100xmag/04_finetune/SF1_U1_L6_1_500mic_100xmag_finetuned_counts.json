@@ -1,0 +1,19 @@
+{
+  "image": "C:\\Python\\ComponentAnalysis\\rock_outputs\\SF1_U1_L6_1_500mic_100xmag\\_tmp\\_tmp\\SF1_U1_L6_1_500mic_100xmag_working.png",
+  "input_mask": "C:\\Python\\ComponentAnalysis\\rock_outputs\\SF1_U1_L6_1_500mic_100xmag\\01_segmentation\\predictions\\SF1_U1_L6_1_500mic_100xmag_working_IG2_full_set_cp_SAM_pred.tif",
+  "basis": "raw",
+  "base_count": 1706,
+  "deleted_count": 0,
+  "added_count": 0,
+  "corrected_mask": "C:\\Python\\ComponentAnalysis\\rock_outputs\\SF1_U1_L6_1_500mic_100xmag\\04_finetune\\SF1_U1_L6_1_500mic_100xmag_finetuned_labels.tif",
+  "corrected_overlay": "C:\\Python\\ComponentAnalysis\\rock_outputs\\SF1_U1_L6_1_500mic_100xmag\\04_finetune\\SF1_U1_L6_1_500mic_100xmag_finetuned_overlay.png",
+  "corrected_numbered_overlay": "C:\\Python\\ComponentAnalysis\\rock_outputs\\SF1_U1_L6_1_500mic_100xmag\\04_finetune\\SF1_U1_L6_1_500mic_100xmag_finetuned_numbered_overlay.png",
+  "corrected_count": 1706,
+  "rules": {
+    "delete_min_touched_pixels": 8,
+    "delete_min_overlap_ratio": 0.2,
+    "add_min_area_pixels": 12
+  },
+  "deleted_labels": [],
+  "delete_events": []
+}

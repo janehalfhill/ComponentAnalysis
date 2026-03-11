@@ -12,12 +12,18 @@ import sys
 import os
 import subprocess
 import shutil
+import socket
+import webbrowser
+import re
+import urllib.request
+import urllib.error
 from pathlib import Path
 import importlib
 import traceback
 import time
 import json
 from typing import Callable
+from datetime import datetime, timezone
 
 import matplotlib
 matplotlib.use("Agg")
@@ -30,6 +36,8 @@ from skimage.measure import find_contours, label, regionprops
 SCRIPT_DIR = Path(__file__).resolve().parent
 # Supports both old layout (script at repo root) and new layout (script in app/).
 REPO_ROOT = SCRIPT_DIR.parent if (SCRIPT_DIR.name.lower() == "app") else SCRIPT_DIR
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
 
 def _bootstrap_local_imagegrains_imports() -> None:
@@ -55,9 +63,644 @@ _bootstrap_local_imagegrains_imports()
 from imagegrains import __cp_version__, data_loader, grainsizing, plotting  # noqa: E402
 from imagegrains.segmentation_helper import predict_single_image  # noqa: E402
 
+try:
+    from minio_storage import (
+        MinIOStorage,
+        MinIOStorageError,
+        build_metadata_record,
+        load_minio_config,
+    )
+    _MINIO_IMPORT_ERROR = ""
+except Exception as exc:
+    MinIOStorage = None  # type: ignore[assignment]
+    MinIOStorageError = RuntimeError  # type: ignore[assignment]
+    build_metadata_record = None  # type: ignore[assignment]
+    load_minio_config = None  # type: ignore[assignment]
+    _MINIO_IMPORT_ERROR = str(exc)
+
+_MINIO_CLIENT_CACHE = None
+_MINIO_DISABLED_REASON = None
+_MINIO_STARTUP_DONE = False
+_MINIO_SHARED_SAMPLE_ID = "__ml_backend"
+_MINIO_SHARED_CATEGORY = "images"
+_MINIO_DISCOVERED_CONSOLE_URL = None
+
 
 def _str2bool(value: str) -> bool:
     return str(value).strip().lower() in {"1", "true", "yes", "y", "on"}
+
+
+def _record_artifact_metadata(payload: dict) -> None:
+    """Write artifact/label metadata to PostgreSQL when available.
+
+    Fallback behavior (default): append JSONL records locally so metadata is never lost.
+    """
+
+    dsn = os.getenv("ROCK_METADATA_POSTGRES_DSN", "").strip()
+    if dsn:
+        try:
+            import psycopg
+
+            with psycopg.connect(dsn) as conn, conn.cursor() as cur:
+                cur.execute(
+                    """
+                    CREATE TABLE IF NOT EXISTS rock_artifacts (
+                        id BIGSERIAL PRIMARY KEY,
+                        sample_id TEXT NOT NULL,
+                        category TEXT NOT NULL,
+                        object_path TEXT NOT NULL,
+                        segment_id INTEGER NULL,
+                        user_label TEXT NULL,
+                        model_version TEXT NULL,
+                        created_at TIMESTAMPTZ NOT NULL
+                    )
+                    """
+                )
+                cur.execute(
+                    """
+                    INSERT INTO rock_artifacts
+                        (sample_id, category, object_path, segment_id, user_label, model_version, created_at)
+                    VALUES
+                        (%(sample_id)s, %(category)s, %(object_path)s, %(segment_id)s, %(user_label)s, %(model_version)s, %(created_at)s)
+                    """,
+                    payload,
+                )
+                conn.commit()
+                return
+        except Exception as exc:
+            print(f"[metadata] PostgreSQL write failed, falling back to JSONL: {exc}")
+
+    fallback_path = Path(
+        os.getenv(
+            "ROCK_METADATA_JSONL",
+            str(REPO_ROOT / "rock_outputs" / "ml_backend" / "metadata_events.jsonl"),
+        )
+    ).expanduser()
+    fallback_path.parent.mkdir(parents=True, exist_ok=True)
+    with fallback_path.open("a", encoding="utf-8") as fh:
+        fh.write(json.dumps(payload, ensure_ascii=True) + "\n")
+
+
+def _is_minio_sync_enabled() -> bool:
+    if load_minio_config is None:
+        explicit = os.getenv("ROCK_MINIO_ENABLED")
+        return _str2bool(explicit) if explicit is not None else False
+    try:
+        load_minio_config()
+        return True
+    except Exception:
+        explicit = os.getenv("ROCK_MINIO_ENABLED")
+        return _str2bool(explicit) if explicit is not None else False
+
+
+def _get_minio_storage(*, _retries: int = 0):
+    """Create and cache MinIO client; retry-tolerant for late server startup."""
+
+    global _MINIO_CLIENT_CACHE, _MINIO_DISABLED_REASON
+    if _MINIO_CLIENT_CACHE is not None:
+        return _MINIO_CLIENT_CACHE
+    if MinIOStorage is None or load_minio_config is None:
+        detail = f": {_MINIO_IMPORT_ERROR}" if _MINIO_IMPORT_ERROR else ""
+        _MINIO_DISABLED_REASON = f"minio_storage import failed{detail}"
+        return None
+    if not _is_minio_sync_enabled():
+        _MINIO_DISABLED_REASON = "no valid MinIO config detected"
+        return None
+
+    try:
+        cfg = load_minio_config()
+    except Exception as exc:
+        _MINIO_DISABLED_REASON = f"config load failed: {exc}"
+        return None
+
+    # Wait for the server to become reachable before creating the client.
+    host, port = _parse_endpoint_host_port(cfg.endpoint)
+    if not _can_connect(host, port):
+        if _retries > 0:
+            _MINIO_DISABLED_REASON = f"server unreachable at {host}:{port}"
+            print(f"[minio] Server not reachable at {host}:{port}; uploads disabled for now.")
+            return None
+        # One-time wait: MinIO may still be booting (just started by the app).
+        print(f"[minio] Waiting for MinIO server at {host}:{port} ...")
+        for _ in range(30):
+            time.sleep(0.5)
+            if _can_connect(host, port):
+                break
+        if not _can_connect(host, port):
+            _MINIO_DISABLED_REASON = f"server unreachable at {host}:{port} after waiting"
+            print(f"[minio] Server still not reachable at {host}:{port}; uploads disabled.")
+            return None
+
+    try:
+        _MINIO_CLIENT_CACHE = MinIOStorage(cfg)
+        _MINIO_DISABLED_REASON = None  # clear any previous transient failure
+        print("[minio] MinIO sync enabled.")
+        return _MINIO_CLIENT_CACHE
+    except Exception as exc:
+        # Don't permanently disable — server may come up later.
+        print(f"[minio] Failed to connect to MinIO (will retry next upload): {exc}")
+        return None
+
+
+def _sync_artifact(
+    *,
+    local_path: Path,
+    sample_id: str,
+    category: str,
+    segment_id: int | None = None,
+    user_label: str | None = None,
+    model_version: str | None = None,
+) -> str | None:
+    """Upload one artifact to MinIO (optional) and record metadata."""
+
+    object_path = str(local_path)
+    storage = _get_minio_storage()
+    if storage is not None:
+        try:
+            object_path = storage.upload_file(
+                local_path=local_path,
+                sample_id=sample_id,
+                category=category,
+            )
+        except MinIOStorageError as exc:
+            print(f"[minio] Upload failed for '{local_path}': {exc}")
+
+    if build_metadata_record is not None:
+        payload = build_metadata_record(
+            sample_id=sample_id,
+            category=category,
+            object_path=object_path,
+            segment_id=segment_id,
+            user_label=user_label,
+            model_version=model_version,
+            created_at=datetime.now(timezone.utc),
+        )
+    else:
+        payload = {
+            "sample_id": sample_id,
+            "category": category,
+            "object_path": object_path,
+            "segment_id": segment_id,
+            "user_label": user_label,
+            "model_version": model_version,
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+    _record_artifact_metadata(payload)
+    return object_path
+
+
+def _parse_endpoint_host_port(endpoint: str) -> tuple[str, int]:
+    raw = str(endpoint).strip()
+    if "://" in raw:
+        raw = raw.split("://", 1)[1]
+    raw = raw.split("/", 1)[0].rsplit("@", 1)[-1]
+    if raw.startswith("[") and "]" in raw:
+        host = raw[1 : raw.index("]")]
+        tail = raw[raw.index("]") + 1 :]
+        if tail.startswith(":"):
+            try:
+                return host, int(tail[1:])
+            except ValueError:
+                return host, 9000
+        return host, 9000
+    if ":" in raw:
+        host, port_raw = raw.rsplit(":", 1)
+        try:
+            return host, int(port_raw)
+        except ValueError:
+            return host, 9000
+    return raw, 9000
+
+
+def _is_local_host(host: str) -> bool:
+    return host.strip().lower() in {"127.0.0.1", "localhost", "0.0.0.0", "::1"}
+
+
+def _can_connect(host: str, port: int, timeout: float = 0.6) -> bool:
+    probe_host = "127.0.0.1" if host == "0.0.0.0" else host
+    try:
+        with socket.create_connection((probe_host, int(port)), timeout=timeout):
+            return True
+    except OSError:
+        return False
+
+
+def _ps_single_quote(value: str) -> str:
+    return str(value).replace("'", "''")
+
+
+def _minio_startup_log_path() -> Path:
+    p = Path(
+        os.getenv(
+            "MINIO_STARTUP_LOG",
+            str(REPO_ROOT / "rock_outputs" / "_minio" / "startup.log"),
+        )
+    ).expanduser().resolve()
+    p.parent.mkdir(parents=True, exist_ok=True)
+    return p
+
+
+def _discover_minio_console_url(wait_seconds: float = 0.0) -> str | None:
+    global _MINIO_DISCOVERED_CONSOLE_URL
+
+    explicit = os.getenv("MINIO_CONSOLE_URL", "").strip()
+    if explicit:
+        _MINIO_DISCOVERED_CONSOLE_URL = explicit
+        return explicit
+
+    if _MINIO_DISCOVERED_CONSOLE_URL and wait_seconds <= 0:
+        return _MINIO_DISCOVERED_CONSOLE_URL
+
+    log_path = _minio_startup_log_path()
+    deadline = time.time() + max(0.0, float(wait_seconds))
+    while True:
+        if log_path.exists():
+            try:
+                text = log_path.read_text(encoding="utf-8", errors="ignore")
+            except Exception:
+                text = ""
+            for line in reversed(text.splitlines()):
+                if "WebUI:" not in line:
+                    continue
+                urls = re.findall(r"https?://[^\s]+", line)
+                if not urls:
+                    continue
+                preferred = (
+                    next((u for u in urls if "127.0.0.1" in u), None)
+                    or next((u for u in urls if "localhost" in u), None)
+                    or urls[-1]
+                )
+                _MINIO_DISCOVERED_CONSOLE_URL = preferred
+                os.environ["MINIO_CONSOLE_URL"] = preferred
+                return preferred
+        if time.time() >= deadline:
+            break
+        time.sleep(0.25)
+    return _MINIO_DISCOVERED_CONSOLE_URL
+
+
+def _http_url_responds(url: str, timeout: float = 0.8) -> bool:
+    try:
+        req = urllib.request.Request(url, method="GET")
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as exc:
+        # HTTP auth/forbidden still means a live endpoint.
+        return 200 <= int(getattr(exc, "code", 500)) < 500
+    except Exception:
+        return False
+
+
+def _minio_bootstrap_settings() -> tuple[str, int, str, str]:
+    cfg = None
+    if load_minio_config is not None:
+        try:
+            cfg = load_minio_config()
+        except Exception:
+            cfg = None
+
+    if cfg is not None:
+        host, port = _parse_endpoint_host_port(cfg.endpoint)
+        access_key = str(cfg.access_key).strip()
+        secret_key = str(cfg.secret_key).strip()
+        return host, port, access_key, secret_key
+
+    endpoint = os.getenv("MINIO_ENDPOINT", "127.0.0.1:9000").strip() or "127.0.0.1:9000"
+    host, port = _parse_endpoint_host_port(endpoint)
+    access_key = (
+        os.getenv("MINIO_ROOT_USER", "").strip()
+        or os.getenv("MINIO_ACCESS_KEY", "").strip()
+        or "geo_user"
+    )
+    secret_key = (
+        os.getenv("MINIO_ROOT_PASSWORD", "").strip()
+        or os.getenv("MINIO_SECRET_KEY", "").strip()
+        or "Segmentation!42"
+    )
+    return host, port, access_key, secret_key
+
+
+def _maybe_start_local_minio() -> None:
+    if not _str2bool(os.getenv("ROCK_MINIO_AUTOSTART", "true")):
+        return
+    host, port, access_key, secret_key = _minio_bootstrap_settings()
+    if not _is_local_host(host):
+        return
+    if _can_connect(host, port):
+        _discover_minio_console_url(wait_seconds=0.2)
+        return
+
+    minio_exe = Path(os.getenv("MINIO_EXE_PATH", r"C:\Windows\System32\minio.exe"))
+    data_dir = Path(os.getenv("MINIO_DATA_DIR", r"C:\minio-data"))
+    if not minio_exe.exists():
+        print(f"[minio] MinIO executable not found at {minio_exe}; cannot autostart.")
+        return
+    data_dir.mkdir(parents=True, exist_ok=True)
+
+    log_path = _minio_startup_log_path()
+    try:
+        log_path.write_text("", encoding="utf-8")
+    except Exception:
+        pass
+
+    ps_command = (
+        "$ErrorActionPreference = 'SilentlyContinue'; "
+        f"$env:MINIO_ROOT_USER = '{_ps_single_quote(access_key)}'; "
+        f"$env:MINIO_ROOT_PASSWORD = '{_ps_single_quote(secret_key)}'; "
+        "Write-Host 'Starting MinIO server...' -ForegroundColor Green; "
+        "Write-Host 'Look for the WebUI: line in the output below to find the console URL' -ForegroundColor Yellow; "
+        "Write-Host ''; "
+        f"& '{_ps_single_quote(str(minio_exe))}' server '{_ps_single_quote(str(data_dir))}' "
+        f"2>&1 | Tee-Object -FilePath '{_ps_single_quote(str(log_path))}' -Append"
+    )
+    cmd = ["powershell", "-NoExit", "-Command", ps_command]
+    flags = 0
+    if os.name == "nt":
+        flags |= getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+        flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    try:
+        subprocess.Popen(cmd, creationflags=flags)
+    except Exception as exc:
+        print(f"[minio] Failed to launch MinIO server: {exc}")
+        return
+
+    for _ in range(30):
+        if _can_connect(host, port):
+            discovered = _discover_minio_console_url(wait_seconds=1.5)
+            if discovered:
+                print(f"[minio] Started local MinIO server on {host}:{port} (console: {discovered}).")
+            else:
+                print(f"[minio] Started local MinIO server on {host}:{port}.")
+            return
+        time.sleep(0.3)
+    print("[minio] MinIO startup requested but server did not become reachable yet.")
+
+
+def _minio_console_url() -> str | None:
+    explicit = os.getenv("MINIO_CONSOLE_URL", "").strip()
+    discovered = _discover_minio_console_url(wait_seconds=2.0)
+    if explicit and _http_url_responds(explicit):
+        return explicit
+    if discovered and _http_url_responds(discovered):
+        return discovered
+
+    host = "127.0.0.1"
+    scheme = "http"
+    api_port = "9000"
+    if load_minio_config is not None:
+        try:
+            cfg = load_minio_config()
+            host, endpoint_port = _parse_endpoint_host_port(cfg.endpoint)
+            api_port = str(endpoint_port)
+            scheme = "https" if cfg.secure else "http"
+        except Exception:
+            endpoint = os.getenv("MINIO_ENDPOINT", "127.0.0.1:9000").strip() or "127.0.0.1:9000"
+            host, endpoint_port = _parse_endpoint_host_port(endpoint)
+            api_port = str(endpoint_port)
+    else:
+        endpoint = os.getenv("MINIO_ENDPOINT", "127.0.0.1:9000").strip() or "127.0.0.1:9000"
+        host, endpoint_port = _parse_endpoint_host_port(endpoint)
+        api_port = str(endpoint_port)
+        scheme = "https" if _str2bool(os.getenv("MINIO_SECURE", "false")) else "http"
+
+    if not host:
+        host = "127.0.0.1"
+    host_for_url = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    console_port = os.getenv("MINIO_CONSOLE_PORT", "9001").strip() or "9001"
+    candidates: list[str] = []
+    if explicit:
+        candidates.append(explicit)
+    if discovered:
+        candidates.append(discovered)
+    candidates.append(f"{scheme}://{host_for_url}:{console_port}")
+    candidates.append(f"{scheme}://{host_for_url}:{api_port}")
+
+    for url in candidates:
+        if _http_url_responds(url):
+            return url
+    return candidates[0] if candidates else None
+
+
+def _open_minio_console(force: bool = False) -> bool:
+    if not force and not _str2bool(os.getenv("ROCK_MINIO_OPEN_BROWSER", "true")):
+        return False
+    url = _minio_console_url()
+    if not url:
+        return False
+    try:
+        webbrowser.open(url, new=2)
+        print(f"[minio] Opened MinIO console: {url}")
+        return True
+    except Exception as exc:
+        print(f"[minio] Could not open browser for MinIO console ({url}): {exc}")
+        return False
+
+
+def _maybe_open_minio_console() -> None:
+    _open_minio_console(force=False)
+
+
+def _iter_classification_crops() -> list[tuple[str, str, Path]]:
+    cls_root = REPO_ROOT / "rock_outputs" / "ml_backend" / "classification"
+    if not cls_root.exists():
+        return []
+    valid_ext = {".png", ".jpg", ".jpeg", ".tif", ".tiff"}
+    rows: list[tuple[str, str, Path]] = []
+    for sample_dir in cls_root.iterdir():
+        if not sample_dir.is_dir():
+            continue
+        for fp in sample_dir.rglob("*"):
+            if fp.is_file() and fp.suffix.lower() in valid_ext:
+                rows.append((sample_dir.name, "crops", fp))
+    return rows
+
+
+def _upload_ml_backend_shared_file(local_path: Path, object_name: str | None = None) -> None:
+    global _MINIO_DISABLED_REASON
+    storage = _get_minio_storage(_retries=1)
+    if storage is None:
+        # One more attempt: clear transient disable reason and retry with full wait.
+        if _MINIO_DISABLED_REASON and "unreachable" in str(_MINIO_DISABLED_REASON):
+            _MINIO_DISABLED_REASON = None
+            storage = _get_minio_storage(_retries=0)
+    if storage is None:
+        reason = _MINIO_DISABLED_REASON or "MinIO sync is not configured."
+        print(f"[minio] Shared upload skipped for '{local_path}': {reason}")
+        return
+    src = Path(local_path).expanduser().resolve()
+    if not src.exists() or not src.is_file():
+        return
+    try:
+        object_path = storage.upload_file(
+            local_path=src,
+            sample_id=_MINIO_SHARED_SAMPLE_ID,
+            category=_MINIO_SHARED_CATEGORY,
+            object_name=object_name or src.name,
+        )
+        print(f"[minio] Shared upload OK: {src.name} -> {object_path}")
+    except Exception as exc:
+        print(f"[minio] Shared upload failed for '{src}': {exc}")
+
+
+def _minio_sync_status_message() -> str:
+    storage = _get_minio_storage()
+    if storage is None:
+        reason = _MINIO_DISABLED_REASON or "not configured"
+        return f"MinIO upload: skipped ({reason})."
+    return "MinIO upload: enabled (bucket path starts with images/__ml_backend/)."
+
+
+def _download_ml_backend_shared_file(
+    *,
+    destination_path: Path,
+    object_name: str,
+    overwrite: bool = False,
+) -> bool:
+    storage = _get_minio_storage()
+    if storage is None:
+        return False
+    dest = Path(destination_path).expanduser().resolve()
+    if dest.exists() and not overwrite:
+        return True
+    try:
+        storage.download_file(
+            sample_id=_MINIO_SHARED_SAMPLE_ID,
+            category=_MINIO_SHARED_CATEGORY,
+            object_name=object_name,
+            destination_path=dest,
+            overwrite=overwrite,
+        )
+        print(f"[minio] Retrieved {object_name} -> {dest}")
+        return True
+    except Exception:
+        return False
+
+
+def _prefetch_ml_backend_assets(output_root: Path | None = None, force: bool = False) -> None:
+    root = (Path(output_root) if output_root is not None else (REPO_ROOT / "rock_outputs"))
+    root = root.expanduser().resolve()
+    ml_root = root / "ml_backend"
+    training_root = ml_root / "training"
+
+    _download_ml_backend_shared_file(
+        destination_path=ml_root / "class_catalog.json",
+        object_name="class_catalog.json",
+        overwrite=force,
+    )
+
+    latest_path = training_root / "latest_run.json"
+    _download_ml_backend_shared_file(
+        destination_path=latest_path,
+        object_name="latest_run.json",
+        overwrite=force,
+    )
+
+    if not latest_path.exists():
+        return
+    try:
+        latest = json.loads(latest_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+
+    checkpoint_path = Path(str(latest.get("metrics", {}).get("checkpoint", ""))).expanduser()
+    if not str(checkpoint_path):
+        checkpoint_path = training_root / "best_model.pt"
+    if not checkpoint_path.is_absolute():
+        checkpoint_path = (training_root / checkpoint_path).resolve()
+
+    got_checkpoint = _download_ml_backend_shared_file(
+        destination_path=checkpoint_path,
+        object_name="best_model.pt",
+        overwrite=force,
+    )
+    if got_checkpoint:
+        latest.setdefault("metrics", {})["checkpoint"] = str(checkpoint_path)
+        try:
+            latest_path.write_text(json.dumps(latest, indent=2), encoding="utf-8")
+        except Exception:
+            pass
+
+
+def _backfill_minio_from_metadata() -> None:
+    storage = _get_minio_storage()
+    if storage is None:
+        return
+
+    metadata_path = Path(
+        os.getenv(
+            "ROCK_METADATA_JSONL",
+            str(REPO_ROOT / "rock_outputs" / "ml_backend" / "metadata_events.jsonl"),
+        )
+    ).expanduser()
+
+    pending: set[tuple[str, str, str]] = set()
+    if metadata_path.exists():
+        try:
+            with metadata_path.open("r", encoding="utf-8") as fh:
+                for raw in fh:
+                    line = raw.strip()
+                    if not line:
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    sample_id = str(row.get("sample_id", "")).strip()
+                    category = str(row.get("category", "")).strip().lower()
+                    obj = str(row.get("object_path", "")).strip()
+                    if not sample_id or category not in {"images", "masks", "crops"} or not obj:
+                        continue
+                    local_path = Path(obj).expanduser()
+                    if local_path.exists() and local_path.is_file():
+                        pending.add((sample_id, category, str(local_path.resolve())))
+        except Exception as exc:
+            print(f"[minio] Could not read metadata JSONL for backfill: {exc}")
+
+    for sample_id, category, fp in _iter_classification_crops():
+        pending.add((sample_id, category, str(fp.resolve())))
+
+    if not pending:
+        return
+
+    limit_raw = os.getenv("ROCK_MINIO_BACKFILL_MAX_FILES", "250").strip()
+    try:
+        limit = max(0, int(limit_raw))
+    except ValueError:
+        limit = 250
+    if limit == 0:
+        return
+
+    uploaded = 0
+    failed = 0
+    for sample_id, category, local_path in sorted(pending):
+        if uploaded >= limit:
+            break
+        try:
+            storage.upload_file(local_path=local_path, sample_id=sample_id, category=category)
+            uploaded += 1
+        except Exception as exc:
+            failed += 1
+            print(f"[minio] Backfill upload failed for '{local_path}': {exc}")
+    if uploaded or failed:
+        print(f"[minio] Backfill complete (uploaded={uploaded}, failed={failed}, considered={len(pending)}).")
+
+
+def _bootstrap_minio_runtime() -> None:
+    global _MINIO_STARTUP_DONE
+    if _MINIO_STARTUP_DONE:
+        return
+    _MINIO_STARTUP_DONE = True
+
+    # Always attempt local MinIO startup for UI availability, even if sync config is disabled.
+    _maybe_start_local_minio()
+    _maybe_open_minio_console()
+
+    if not _is_minio_sync_enabled():
+        return
+    _get_minio_storage()
+    _prefetch_ml_backend_assets()
+    if _str2bool(os.getenv("ROCK_MINIO_BACKFILL_ON_LAUNCH", "true")):
+        _backfill_minio_from_metadata()
 
 
 def _resolve_model_path(model_path: str | None) -> Path:
@@ -237,8 +880,9 @@ def _save_numbered_overlay(image_path: Path, mask: np.ndarray, output_path: Path
 
 def _apply_add_delete_corrections(
     base_labels: np.ndarray,
-    add_binary: np.ndarray,
     delete_binary: np.ndarray,
+    add_binary: np.ndarray | None = None,
+    add_labels: np.ndarray | None = None,
     min_add_area: int = 12,
     min_delete_touch: int = 8,
     min_delete_overlap: float = 0.20,
@@ -279,11 +923,20 @@ def _apply_add_delete_corrections(
         corrected[base_labels == lbl] = 0
 
     # Resolve additions from connected add regions.
-    add_cc = label(add_binary.astype(np.uint8), connectivity=1)
+    if add_labels is not None:
+        add_source = np.asarray(add_labels).astype(np.int32, copy=False)
+    elif add_binary is not None:
+        add_source = (np.asarray(add_binary) > 0).astype(np.int32)
+    else:
+        add_source = np.zeros_like(base_labels, dtype=np.int32)
+
     accepted_add_masks = []
-    for p in regionprops(add_cc):
-        if int(p.area) >= min_add_area:
-            accepted_add_masks.append(add_cc == p.label)
+    color_ids = np.unique(add_source[add_source > 0]).astype(int).tolist()
+    for color_id in color_ids:
+        color_cc = label((add_source == int(color_id)).astype(np.uint8), connectivity=1)
+        for p in regionprops(color_cc):
+            if int(p.area) >= min_add_area:
+                accepted_add_masks.append(color_cc == p.label)
 
     next_label = int(corrected.max()) + 1
     for add_mask_i in accepted_add_masks:
@@ -355,7 +1008,55 @@ def _save_finetune_outputs(
     }
     finetuned_counts_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     payload["review_json"] = str(finetuned_counts_json)
+    model_version = os.getenv("ROCK_MODEL_VERSION", "unknown")
+    _sync_artifact(local_path=corrected_mask_path, sample_id=stem, category="masks", model_version=model_version)
+    _sync_artifact(local_path=corrected_overlay, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=corrected_numbered, sample_id=stem, category="images", model_version=model_version)
     return payload
+
+
+def _save_finetune_preview_outputs(
+    *,
+    image_path: Path,
+    output_dir: Path,
+    stem: str,
+    corrected: np.ndarray,
+) -> dict:
+    """Render non-persistent fine-tune preview assets for visual QA before save."""
+    corrected_count = int(np.unique(corrected[corrected > 0]).size)
+    preview_dir = output_dir / "_preview"
+    preview_dir.mkdir(parents=True, exist_ok=True)
+
+    corrected_mask_path = preview_dir / f"{stem}_finetuned_preview_labels.tif"
+    io.imsave(str(corrected_mask_path), corrected.astype(np.uint16))
+
+    corrected_overlay = preview_dir / f"{stem}_finetuned_preview_overlay.png"
+    fig = plt.figure(figsize=(10, 10))
+    plotting.plot_single_img_pred(
+        str(image_path),
+        str(corrected_mask_path),
+        file_id=f"{stem}_finetuned_preview",
+        alpha=0.5,
+        bg_color="black",
+    )
+    fig.savefig(corrected_overlay, dpi=300, bbox_inches="tight", pad_inches=0)
+    plt.close(fig)
+
+    corrected_numbered = preview_dir / f"{stem}_finetuned_preview_numbered_overlay.png"
+    _save_numbered_overlay(
+        image_path=image_path,
+        mask=corrected,
+        output_path=corrected_numbered,
+        title=f"{stem}_finetuned_preview",
+        count=corrected_count,
+    )
+    return {
+        "corrected_mask": str(corrected_mask_path),
+        "corrected_overlay": str(corrected_overlay),
+        "corrected_numbered_overlay": str(corrected_numbered),
+        "corrected_count": corrected_count,
+        "is_preview": True,
+    }
 
 
 def _save_classification_outputs(
@@ -443,6 +1144,18 @@ def _save_classification_outputs(
     out_json = output_dir / f"{stem}_classifications.json"
     out_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
     payload["classification_json"] = str(out_json)
+    model_version = os.getenv("ROCK_MODEL_VERSION", "unknown")
+    _sync_artifact(local_path=class_map_path, sample_id=stem, category="masks", model_version=model_version)
+    _sync_artifact(local_path=overlay_path, sample_id=stem, category="images", model_version=model_version)
+    for row in assignments:
+        _sync_artifact(
+            local_path=out_json,
+            sample_id=stem,
+            category="images",
+            segment_id=int(row["label_id"]),
+            user_label=str(row["class_name"]),
+            model_version=model_version,
+        )
     return payload
 
 
@@ -519,7 +1232,16 @@ def _build_ml_dataset_from_classifications(
                 cls_dir = images_root / class_name
                 cls_dir.mkdir(parents=True, exist_ok=True)
                 out_name = f"{sample_id}_lbl{label_id:05d}.png"
-                cv2.imwrite(str(cls_dir / out_name), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+                crop_out = cls_dir / out_name
+                cv2.imwrite(str(crop_out), cv2.cvtColor(crop, cv2.COLOR_RGB2BGR))
+                _sync_artifact(
+                    local_path=crop_out,
+                    sample_id=sample_id,
+                    category="crops",
+                    segment_id=label_id,
+                    user_label=class_name,
+                    model_version=os.getenv("ROCK_MODEL_VERSION", "unknown"),
+                )
                 counts_by_class[class_name] = counts_by_class.get(class_name, 0) + 1
                 total_samples += 1
                 wrote_one = True
@@ -739,9 +1461,11 @@ def train_ml_backend(
         "metrics": metrics,
         "timestamp": stamp,
     }
-    (training_root / "latest_run.json").write_text(
-        json.dumps(latest, indent=2), encoding="utf-8"
-    )
+    latest_path = training_root / "latest_run.json"
+    latest_path.write_text(json.dumps(latest, indent=2), encoding="utf-8")
+    _upload_ml_backend_shared_file(latest_path, object_name="latest_run.json")
+    checkpoint_path = Path(str(metrics.get("checkpoint", ""))).expanduser().resolve()
+    _upload_ml_backend_shared_file(checkpoint_path, object_name="best_model.pt")
     return latest
 
 
@@ -788,6 +1512,7 @@ def predict_classes_from_latest_model(
             progress_cb(pct, msg)
 
     output_root = Path(output_root).expanduser().resolve()
+    _prefetch_ml_backend_assets(output_root=output_root)
     latest_path = output_root / "ml_backend" / "training" / "latest_run.json"
     if not latest_path.exists():
         return None
@@ -2059,6 +2784,14 @@ def process_image(
     counts_payload["numbered_diagnostic_overlay"] = str(numbered_diagnostic_path)
 
     counts_path.write_text(json.dumps(counts_payload, indent=2), encoding="utf-8")
+    model_version = str(model_id)
+    _sync_artifact(local_path=image_path, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=overlay_path, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=numbered_overlay_path, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=diagnostics_path, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=numbered_diagnostic_path, sample_id=stem, category="images", model_version=model_version)
+    _sync_artifact(local_path=pred_mask_path, sample_id=stem, category="masks", model_version=model_version)
+    _sync_artifact(local_path=resampled_mask_path, sample_id=stem, category="masks", model_version=model_version)
     _notify(100, "Completed.")
 
     return {
@@ -2610,11 +3343,15 @@ def launch_ui() -> None:
 
 def launch_qt_ui() -> None:
     try:
-        from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPoint
-        from PySide6.QtGui import QPixmap, QFont, QColor, QPalette, QIcon, QCursor, QImage
+        from PySide6.QtCore import Qt, QThread, Signal, QSize, QTimer, QPoint, QPointF
+        from PySide6.QtGui import (
+            QPixmap, QFont, QColor, QPalette, QIcon, QCursor, QImage,
+            QShortcut, QKeySequence, QPainter, QPainterPath, QPen, QTransform,
+        )
         from PySide6.QtWidgets import (
             QApplication,
             QCheckBox,
+            QColorDialog,
             QComboBox,
             QDialog,
             QFileDialog,
@@ -2744,6 +3481,34 @@ def launch_qt_ui() -> None:
             stop:0 #10b981, stop:1 #34d399);
     }
     QPushButton#green:disabled { background: #064e3b; color: #4b5563; }
+    QPushButton#danger {
+        background: transparent;
+        border: 1px solid #ef4444;
+        color: #ef4444;
+        padding: 6px 22px;
+        font-size: 12px;
+        border-radius: 6px;
+    }
+    QPushButton#danger:hover {
+        background: rgba(239,68,68,0.12);
+        border-color: #f87171;
+        color: #f87171;
+    }
+    QPushButton#danger:disabled { border-color: #374151; color: #374151; }
+    QPushButton#ghost {
+        background: transparent;
+        border: 1px solid #374151;
+        color: #9ca3af;
+        padding: 5px 16px;
+        font-size: 11px;
+        border-radius: 6px;
+    }
+    QPushButton#ghost:hover {
+        background: rgba(255,255,255,0.05);
+        border-color: #4b5563;
+        color: #d1d5db;
+    }
+    QPushButton#ghost:disabled { border-color: #1f2937; color: #374151; }
     QPushButton#smallBtn {
         padding: 5px 12px;
         font-size: 11px;
@@ -2862,39 +3627,86 @@ def launch_qt_ui() -> None:
                 self.clicked.emit(self._title, self._path)
 
     class ImagePreviewDialog(QDialog):
-        """Full-size image viewer with scroll, mouse-wheel zoom, keyboard nav."""
-        def __init__(self, title: str, image_path: str, parent: QWidget | None = None):
+        """Modal preview popup with zoom + keyboard cycling across preview images."""
+        def __init__(
+            self,
+            items: list[tuple[str, str]],
+            start_index: int = 0,
+            parent: QWidget | None = None,
+        ):
             super().__init__(parent)
-            self.setWindowTitle(title)
+            self._items = [(str(t), str(p)) for t, p in items if str(p)]
+            if not self._items:
+                self._items = [("Preview", "")]
+            self._idx = max(0, min(int(start_index), len(self._items) - 1))
+            self._zoom = 1.0
+            self._original_pm = QPixmap()
+
+            self.setWindowTitle("Preview")
             self.resize(1200, 850)
             self.setStyleSheet("QDialog { background: #0f1114; }")
+            self.setModal(True)
+            self.setWindowModality(Qt.WindowModality.WindowModal)
             layout = QVBoxLayout(self)
             layout.setContentsMargins(0, 0, 0, 0)
 
-            self._zoom = 1.0
-            self._original_pm = QPixmap(image_path)
             self._scroll = QScrollArea(self)
             self._scroll.setWidgetResizable(False)
             self._scroll.setAlignment(Qt.AlignmentFlag.AlignCenter)
+            self._scroll.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._scroll.viewport().setFocusPolicy(Qt.FocusPolicy.NoFocus)
+            self._scroll.installEventFilter(self)
             self._img_lbl = QLabel()
             self._img_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
             self._img_lbl.setStyleSheet("background: #0f1114;")
+            self._img_lbl.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             self._scroll.setWidget(self._img_lbl)
             layout.addWidget(self._scroll)
 
             # Bottom bar.
-            self._bar = QLabel(f"  {image_path}")
+            self._bar = QLabel("  ")
             self._bar.setObjectName("dimLabel")
             self._bar.setFixedHeight(28)
             self._bar.setStyleSheet("background: #131519; color: #4b5563; padding-left: 12px;")
             layout.addWidget(self._bar)
 
             self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
-            # Fit on open.
-            QTimer.singleShot(50, self._zoom_fit)
+            self._set_current(self._idx, reset_zoom=False)
+            QTimer.singleShot(50, lambda: (self._zoom_fit(), self.setFocus()))  # Fit + grab focus on open.
+
+        def _set_current(self, idx: int, reset_zoom: bool = True) -> None:
+            self._idx = int(max(0, min(idx, len(self._items) - 1)))
+            title, image_path = self._items[self._idx]
+            self._original_pm = QPixmap(image_path)
+            self.setWindowTitle(title)
+            if reset_zoom:
+                self._zoom_fit()
+            else:
+                self._apply_zoom()
+
+        def _cycle(self, direction: int) -> None:
+            if not self._items:
+                return
+            nxt = (self._idx + int(direction)) % len(self._items)
+            self._set_current(nxt, reset_zoom=True)
+            self.setFocus()  # Ensure dialog keeps focus after cycling.
+
+        def eventFilter(self, obj, event) -> bool:
+            """Intercept arrow keys from scroll area so they cycle images."""
+            if event.type() == event.Type.KeyPress:
+                key = event.key()
+                if key == Qt.Key.Key_Left:
+                    self._cycle(-1)
+                    return True
+                if key == Qt.Key.Key_Right:
+                    self._cycle(1)
+                    return True
+            return super().eventFilter(obj, event)
 
         def _apply_zoom(self) -> None:
             if self._original_pm.isNull():
+                self._img_lbl.setPixmap(QPixmap())
+                self._img_lbl.setText("Image not found.")
                 return
             z = self._zoom
             sw = max(1, int(self._original_pm.width() * z))
@@ -2907,7 +3719,10 @@ def launch_qt_ui() -> None:
             )
             self._img_lbl.setPixmap(pm)
             self._img_lbl.setFixedSize(pm.size())
-            self._bar.setText(f"  Zoom: {z:.0%}  |  {self.windowTitle()}")
+            _title, image_path = self._items[self._idx]
+            self._bar.setText(
+                f"  [{self._idx + 1}/{len(self._items)}]  Zoom: {z:.0%}  |  {image_path}"
+            )
 
         def _zoom_fit(self) -> None:
             if self._original_pm.isNull():
@@ -2951,11 +3766,9 @@ def launch_qt_ui() -> None:
             elif key == Qt.Key.Key_9:
                 self._zoom_fit()
             elif key == Qt.Key.Key_Left:
-                self._scroll.horizontalScrollBar().setValue(
-                    self._scroll.horizontalScrollBar().value() - step)
+                self._cycle(-1)
             elif key == Qt.Key.Key_Right:
-                self._scroll.horizontalScrollBar().setValue(
-                    self._scroll.horizontalScrollBar().value() + step)
+                self._cycle(1)
             elif key == Qt.Key.Key_Up:
                 self._scroll.verticalScrollBar().setValue(
                     self._scroll.verticalScrollBar().value() - step)
@@ -3011,8 +3824,10 @@ def launch_qt_ui() -> None:
 
     class EmbeddedFineTuneEditor(QWidget):
         """Canvas-only editor.  Tool controls live in the left side-panel."""
+        applied = Signal(object)
         saved = Signal(object)
         status = Signal(str)
+        add_color_changed = Signal(int, object)
 
         def __init__(self, parent: QWidget | None = None):
             super().__init__(parent)
@@ -3027,6 +3842,17 @@ def launch_qt_ui() -> None:
             self.base_labels: np.ndarray | None = None
             self.add_mask: np.ndarray | None = None
             self.del_mask: np.ndarray | None = None
+            self.add_palette: list[tuple[int, int, int]] = [
+                (20, 210, 120),
+                (255, 159, 67),
+                (255, 99, 132),
+                (72, 201, 176),
+                (120, 111, 255),
+                (0, 210, 255),
+                (176, 190, 197),
+                (255, 214, 10),
+            ]
+            self.active_add_color_id: int = 1
             self.mode: str = "add"
             self.tool: str = "brush"
             self.brush: int = 12
@@ -3098,6 +3924,32 @@ def launch_qt_ui() -> None:
             self.tool = str(text)
             self.status.emit(f"Tool: {self.tool}  |  Mode: {self.mode}")
 
+        def set_active_add_color_id(self, color_id: int) -> None:
+            if not self.add_palette:
+                return
+            cid = max(1, min(int(color_id), len(self.add_palette)))
+            self.active_add_color_id = cid
+            self.add_color_changed.emit(cid, self.add_palette[cid - 1])
+            self.status.emit(f"Active add color: #{cid}")
+
+        def set_add_palette_color(self, color_id: int, rgb: tuple[int, int, int]) -> None:
+            if not self.add_palette:
+                return
+            cid = max(1, min(int(color_id), len(self.add_palette)))
+            self.add_palette[cid - 1] = (int(rgb[0]), int(rgb[1]), int(rgb[2]))
+            if self.active_add_color_id == cid:
+                self.add_color_changed.emit(cid, self.add_palette[cid - 1])
+            self._request_redraw()
+
+        def get_add_palette(self) -> list[tuple[int, int, int]]:
+            return list(self.add_palette)
+
+        def _build_add_palette_lut(self) -> np.ndarray:
+            lut = np.zeros((len(self.add_palette) + 1, 3), dtype=np.uint8)
+            for i, rgb in enumerate(self.add_palette, start=1):
+                lut[i] = [int(rgb[0]), int(rgb[1]), int(rgb[2])]
+            return lut
+
         def _set_brush(self, value: int) -> None:
             self.brush = int(value)
 
@@ -3135,7 +3987,7 @@ def launch_qt_ui() -> None:
                 raise ValueError("Fine-tune requires a 2D label mask.")
             self.image_rgb = self._to_uint8_rgb(img)
             self.base_labels = labels.astype(np.int32, copy=False)
-            self.add_mask = np.zeros_like(self.base_labels, dtype=np.uint8)
+            self.add_mask = np.zeros_like(self.base_labels, dtype=np.int32)
             self.del_mask = np.zeros_like(self.base_labels, dtype=np.uint8)
             self._undo_stack.clear()
             self._redo_stack.clear()
@@ -3145,6 +3997,8 @@ def launch_qt_ui() -> None:
             self._base_composite = None
             self._rebuild_base_composite()
             self.base_count = int(np.unique(self.base_labels[self.base_labels > 0]).size)
+            self.active_add_color_id = max(1, min(self.active_add_color_id, len(self.add_palette)))
+            self.add_color_changed.emit(self.active_add_color_id, self.add_palette[self.active_add_color_id - 1])
             self.status.emit(
                 f"Loaded {self.base_count} labels | Tool: {self.tool} | Mode: {self.mode}"
             )
@@ -3218,15 +4072,17 @@ def launch_qt_ui() -> None:
             img = self._base_composite.copy()
 
             # fast overlay — avoid per-pixel float conversion where possible
-            _add_tint = np.array([9, 95, 54], dtype=np.int16)   # 0.45 * [20,210,120]
             _del_tint = np.array([104, 32, 32], dtype=np.int16) # 0.45 * [230,70,70]
             if self.show_add and self.add_mask is not None:
-                am = self.add_mask > 0
+                add_ids = self.add_mask.astype(np.int32, copy=False)
+                am = add_ids > 0
                 if np.any(am):
-                    pix = img[am].astype(np.int16)
-                    pix = ((pix * 55) >> 6) + _add_tint  # ~0.55x via integer shift
-                    np.clip(pix, 0, 255, out=pix)
-                    img[am] = pix.astype(np.uint8)
+                    lut = self._build_add_palette_lut()
+                    tint = lut[np.clip(add_ids, 0, lut.shape[0] - 1)]
+                    img[am] = (
+                        0.55 * img[am].astype(np.float32)
+                        + 0.45 * tint[am].astype(np.float32)
+                    ).astype(np.uint8)
             if self.show_delete and self.del_mask is not None:
                 dm = self.del_mask > 0
                 if np.any(dm):
@@ -3367,14 +4223,16 @@ def launch_qt_ui() -> None:
             if self.mode == "add":
                 target = self.add_mask
                 opposite = self.del_mask
+                add_val = int(self.active_add_color_id)
             else:
                 target = self.del_mask
                 opposite = self.add_mask
-            cv2.circle(target, (x, y), int(self.brush), color=1, thickness=-1)
+                add_val = 1
+            cv2.circle(target, (x, y), int(self.brush), color=add_val, thickness=-1)
             cv2.circle(opposite, (x, y), int(self.brush), color=0, thickness=-1)
             if last is not None:
                 lx, ly = last
-                cv2.line(target, (int(lx), int(ly)), (x, y), color=1, thickness=max(2, int(self.brush * 2)))
+                cv2.line(target, (int(lx), int(ly)), (x, y), color=add_val, thickness=max(2, int(self.brush * 2)))
                 cv2.line(opposite, (int(lx), int(ly)), (x, y), color=0, thickness=max(2, int(self.brush * 2)))
 
         def _push_undo(self) -> None:
@@ -3397,11 +4255,23 @@ def launch_qt_ui() -> None:
                 return
             region = self.base_labels == lbl
             if self.mode == "add":
-                self.add_mask[region] = 1
+                self.add_mask[region] = int(self.active_add_color_id)
                 self.del_mask[region] = 0
             else:
                 self.del_mask[region] = 1
                 self.add_mask[region] = 0
+
+        def _pick_add_color_from_point(self, x: int, y: int) -> None:
+            if self.add_mask is None:
+                return
+            h, w = self.add_mask.shape
+            x = int(max(0, min(w - 1, x)))
+            y = int(max(0, min(h - 1, y)))
+            cid = int(self.add_mask[y, x])
+            if cid <= 0:
+                self.status.emit("Pick color: click an added region.")
+                return
+            self.set_active_add_color_id(cid)
 
         def undo(self) -> None:
             if not self._undo_stack or self.add_mask is None or self.del_mask is None:
@@ -3434,7 +4304,9 @@ def launch_qt_ui() -> None:
                 self.status.emit("Deselect tool active.")
                 return
             self._push_undo()
-            if self.tool in ("fill", "pick", "add_pt"):
+            if self.tool == "pick" and self.mode == "add":
+                self._pick_add_color_from_point(x, y)
+            elif self.tool in ("fill", "pick", "add_pt"):
                 self._apply_point_region(x, y)
             else:
                 self._paint_to_masks(x, y, None)
@@ -3471,18 +4343,65 @@ def launch_qt_ui() -> None:
             self.status.emit("Edits cleared.")
             self._request_redraw()
 
-        def _save(self) -> None:
-            if any(x is None for x in [self.image_path, self.mask_path, self.output_dir, self.stem, self.base_labels, self.add_mask, self.del_mask]):
+        def _compute_corrections(self) -> tuple[np.ndarray, list[int], int, list[dict[str, float | int]]] | None:
+            if any(
+                x is None
+                for x in [
+                    self.image_path,
+                    self.mask_path,
+                    self.output_dir,
+                    self.stem,
+                    self.base_labels,
+                    self.add_mask,
+                    self.del_mask,
+                ]
+            ):
                 self.status.emit("Fine-tune unavailable. Run analysis first.")
-                return
-            corrected, deleted_labels, added_count, delete_events = _apply_add_delete_corrections(
+                return None
+            return _apply_add_delete_corrections(
                 base_labels=self.base_labels,
+                add_labels=self.add_mask,
                 add_binary=(self.add_mask > 0),
                 delete_binary=(self.del_mask > 0),
                 min_add_area=self.min_add_area,
                 min_delete_touch=self.min_delete_touch,
                 min_delete_overlap=self.min_delete_overlap,
             )
+
+        def _apply_preview(self) -> None:
+            computed = self._compute_corrections()
+            if computed is None:
+                return
+            corrected, _, _, _ = computed
+            payload = _save_finetune_preview_outputs(
+                image_path=Path(self.image_path),
+                output_dir=Path(self.output_dir),
+                stem=str(self.stem),
+                corrected=corrected,
+            )
+            # Commit preview corrections into the editor baseline so the canvas
+            # renders true segmented regions (not temporary add/delete smudges).
+            self.base_labels = corrected.astype(np.int32, copy=False)
+            self.base_count = int(payload.get("corrected_count", self.base_count))
+            if self.add_mask is not None:
+                self.add_mask[...] = 0
+            if self.del_mask is not None:
+                self.del_mask[...] = 0
+            self._undo_stack.clear()
+            self._redo_stack.clear()
+            self._seg_lut = None
+            self._edge_mask = None
+            self._base_composite = None
+            self._rebuild_base_composite()
+            self._request_redraw()
+            self.status.emit(f"Fine-tune applied (preview) — corrected count: {payload.get('corrected_count')}")
+            self.applied.emit(payload)
+
+        def _save(self) -> None:
+            computed = self._compute_corrections()
+            if computed is None:
+                return
+            corrected, deleted_labels, added_count, delete_events = computed
             payload = _save_finetune_outputs(
                 image_path=Path(self.image_path),
                 input_mask_path=Path(self.mask_path),
@@ -3818,6 +4737,30 @@ def launch_qt_ui() -> None:
             self._emit_composition()
             self._request_redraw()
 
+        def remove_class(self, class_id: int) -> None:
+            """
+            Remove a class index from current assignments.
+            - Grains assigned to removed class become unlabeled (0).
+            - Class ids above removed index shift down by 1.
+            """
+            cid = int(class_id)
+            if cid <= 0:
+                return
+            if self.grain_classes is not None:
+                self._push_undo()
+                gc = self.grain_classes.astype(np.int32, copy=False)
+                remapped = gc.copy()
+                remapped[gc == cid] = 0
+                remapped[gc > cid] -= 1
+                self.grain_classes = remapped.astype(np.uint8, copy=False)
+            if self.active_class == cid:
+                self.active_class = max(1, cid - 1)
+            elif self.active_class > cid:
+                self.active_class -= 1
+            self.class_changed.emit(self.active_class)
+            self._emit_composition()
+            self._request_redraw()
+
         def _emit_composition(self) -> None:
             """Emit live composition percentages by class (grain% and area%)."""
             if self.grain_classes is None or self.labels is None:
@@ -4143,6 +5086,70 @@ def launch_qt_ui() -> None:
         b.clicked.connect(slot)
         return b
 
+    # ---- Eye-open / eye-closed icon helpers --------------------------------
+    import math as _math
+
+    def _draw_eye_pixmap(opened: bool, sz: int = 18, color: str = "#c5cad3") -> QPixmap:
+        pix = QPixmap(sz, sz)
+        pix.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        pen = QPen(QColor(color))
+        pen.setWidthF(1.6)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        p.setPen(pen)
+        if opened:
+            path = QPainterPath()
+            path.moveTo(1, sz / 2)
+            path.cubicTo(sz * 0.28, sz * 0.10, sz * 0.72, sz * 0.10, sz - 1, sz / 2)
+            path.cubicTo(sz * 0.72, sz * 0.90, sz * 0.28, sz * 0.90, 1, sz / 2)
+            p.drawPath(path)
+            p.setBrush(QColor(color))
+            r = sz * 0.16
+            p.drawEllipse(QPointF(sz / 2, sz / 2), r, r)
+        else:
+            y_top = sz * 0.32
+            y_sag = sz * 0.68
+            path = QPainterPath()
+            path.moveTo(1, y_top)
+            path.cubicTo(sz * 0.30, y_sag + 2, sz * 0.70, y_sag + 2, sz - 1, y_top)
+            p.drawPath(path)
+            lash = sz * 0.18
+            for lx, ly, angle in [
+                (sz * 0.18, y_top + (y_sag - y_top) * 0.30, -0.50),
+                (sz * 0.34, y_top + (y_sag - y_top) * 0.72, -0.18),
+                (sz * 0.50, y_sag + 1,                        0.00),
+                (sz * 0.66, y_top + (y_sag - y_top) * 0.72,  0.18),
+                (sz * 0.82, y_top + (y_sag - y_top) * 0.30,  0.50),
+            ]:
+                dx = _math.sin(angle) * lash
+                dy = _math.cos(angle) * lash
+                p.drawLine(QPointF(lx, ly), QPointF(lx + dx, ly + dy))
+        p.end()
+        return pix
+
+    def _make_eye_toggle_icon(sz: int = 18) -> QIcon:
+        icon = QIcon()
+        icon.addPixmap(
+            _draw_eye_pixmap(True, sz, "#c5cad3"),
+            QIcon.Mode.Normal, QIcon.State.On,
+        )
+        icon.addPixmap(
+            _draw_eye_pixmap(False, sz, "#4b5563"),
+            QIcon.Mode.Normal, QIcon.State.Off,
+        )
+        return icon
+
+    _eye_toggle_icon = None  # created after QApplication exists
+    _EYE_BTN_CSS = """
+        QPushButton {
+            border: none; background: transparent; padding: 0px;
+        }
+        QPushButton:hover {
+            background: rgba(255,255,255,0.06); border-radius: 3px;
+        }
+    """
+
     def _metric_widget(caption: str, style_name: str = "") -> tuple:
         """Returns (container_widget, value_label)."""
         w = QWidget()
@@ -4166,6 +5173,7 @@ def launch_qt_ui() -> None:
     app = QApplication.instance() or QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(GLOBAL_QSS)
+    _eye_toggle_icon = _make_eye_toggle_icon(18)
 
     win = QMainWindow()
     win.setWindowTitle("Rock Segmentation Analyzer")
@@ -4196,6 +5204,11 @@ def launch_qt_ui() -> None:
     h_lay.addWidget(title)
     h_lay.addWidget(subtitle)
     h_lay.addStretch()
+    hot_reload_btn = QPushButton("Reload App")
+    hot_reload_btn.setObjectName("smallBtn")
+    hot_reload_btn.setFixedWidth(96)
+    hot_reload_btn.setToolTip("Restart app in place (Ctrl+Shift+R)")
+    h_lay.addWidget(hot_reload_btn)
     main_layout.addWidget(header)
 
     # BODY
@@ -4392,24 +5405,127 @@ def launch_qt_ui() -> None:
         QPushButton:hover {{ background: #2b3544; border-color: #3b82f6; }}
         QPushButton:checked {{ background: #2563eb; color: #ffffff; border-color: #2563eb; }}
     """
+    _BLUE_BTN_CSS = """
+        QPushButton {
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
+                stop:0 #2563eb, stop:1 #3b82f6);
+            border: none; color: white; padding: 8px 24px;
+            font-size: 13px; font-weight: 700; border-radius: 6px;
+            text-align: left;
+        }
+        QPushButton:hover {
+            background: qlineargradient(x1:0,y1:0,x2:1,y2:0,
+                stop:0 #3b82f6, stop:1 #60a5fa);
+        }
+        QPushButton:disabled { background: #1e3a5f; color: #4b5563; }
+    """
     # Row 1: selection / drawing tools
     tool_row1 = QHBoxLayout()
     tool_row1.setSpacing(5)
     _TOOLS_ROW1 = [
-        ("ESC",  "deselect", "Deselect",           "#9ca3af"),
-        (" + ",  "add_pt",   "Add region (click)",  "#34d399"),
-        (" B ",  "brush",    "Brush  [B]",          "#60a5fa"),
-        (" F ",  "fill",     "Fill region  [F]",    "#f59e0b"),
-        (" P ",  "pick",     "Pick label  [P]",     "#a78bfa"),
-        (" H ",  "pan",      "Pan / drag  [Space]", "#9ca3af"),
+        ("deselect", "Deselect  [Esc]", "#9ca3af", "✕"),
+        ("add_pt",   "Add region (click)", "#34d399", "✚"),
+        ("brush",    "Brush  [B]", "#60a5fa", "🖌"),
+        ("fill",     "Fill region  [F]", "#f59e0b", "🪣"),
+        ("pick",     "Pick ADD color from existing add  [P]", "#a78bfa", "🎯"),
     ]
+    _TOOL_ICON_FILES = {
+        "deselect": "cross.png",
+        "add_pt": "add-anchor.png",
+        "brush": "paint-brush.png",
+        "fill": "paint-bucket.png",
+        "pick": "color-picker.png",
+        "undo": "undo.png",
+        "color_wheel": "colour.png",
+    }
+    _tool_icon_dir = REPO_ROOT / "assets" / "tool_icons"
+
+    def _builtin_tool_icon(tid: str, color_hex: str) -> QIcon:
+        sz = 24
+        pix = QPixmap(sz, sz)
+        pix.fill(QColor(0, 0, 0, 0))
+        p = QPainter(pix)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        c = QColor(color_hex)
+        pen = QPen(c)
+        pen.setWidth(2)
+        p.setPen(pen)
+        p.setBrush(c)
+
+        if tid == "deselect":
+            p.setBrush(QColor(0, 0, 0, 0))
+            p.drawEllipse(6, 6, 12, 12)
+            p.drawLine(8, 8, 16, 16)
+            p.drawLine(16, 8, 8, 16)
+        elif tid == "add_pt":
+            p.setPen(QPen(c, 2))
+            p.drawLine(12, 5, 12, 19)
+            p.drawLine(5, 12, 19, 12)
+        elif tid == "brush":
+            path = QPainterPath()
+            path.moveTo(6, 17)
+            path.lineTo(11, 12)
+            path.lineTo(16, 17)
+            path.lineTo(11, 22)
+            path.closeSubpath()
+            p.drawPath(path)
+            p.drawRoundedRect(11, 3, 7, 12, 3, 3)
+        elif tid == "fill":
+            p.drawRoundedRect(5, 4, 10, 10, 2, 2)
+            p.drawEllipse(15, 13, 5, 7)
+        elif tid == "pick":
+            p.setPen(QPen(c, 2))
+            p.drawEllipse(6, 6, 7, 7)
+            p.drawLine(12, 12, 19, 19)
+            p.drawEllipse(17, 17, 3, 3)
+        elif tid == "undo":
+            p.setPen(QPen(c, 2))
+            p.setBrush(QColor(0, 0, 0, 0))
+            path = QPainterPath()
+            path.moveTo(18, 7)
+            path.cubicTo(10, 7, 7, 9, 7, 13)
+            path.cubicTo(7, 17, 10, 19, 16, 19)
+            p.drawPath(path)
+            p.drawLine(7, 13, 11, 10)
+            p.drawLine(7, 13, 11, 16)
+        elif tid == "redo":
+            p.setPen(QPen(c, 2))
+            p.setBrush(QColor(0, 0, 0, 0))
+            path = QPainterPath()
+            path.moveTo(6, 7)
+            path.cubicTo(14, 7, 17, 9, 17, 13)
+            path.cubicTo(17, 17, 14, 19, 8, 19)
+            p.drawPath(path)
+            p.drawLine(17, 13, 13, 10)
+            p.drawLine(17, 13, 13, 16)
+        p.end()
+        return QIcon(pix)
+
+    def _tool_icon(tid: str) -> QIcon | None:
+        if tid == "redo":
+            undo_fp = _tool_icon_dir / _TOOL_ICON_FILES.get("undo", "")
+            if undo_fp.exists():
+                px = QPixmap(str(undo_fp))
+                if not px.isNull():
+                    mirrored = px.transformed(QTransform().scale(-1, 1))
+                    return QIcon(mirrored)
+        fp = _tool_icon_dir / _TOOL_ICON_FILES.get(tid, "")
+        if fp.exists():
+            return QIcon(str(fp))
+        return None
+
     _tool_btns: dict[str, QPushButton] = {}
-    for label, tid, tip, fg in _TOOLS_ROW1:
-        b = QPushButton(label)
+    for tid, tip, fg, _fallback_glyph in _TOOLS_ROW1:
+        b = QPushButton("")
         b.setToolTip(tip)
         b.setFixedSize(40, 32)
         b.setStyleSheet(_TOOL_BTN_CSS.format(fg=fg))
         b.setCheckable(True)
+        icon = _tool_icon(tid)
+        if icon is None:
+            icon = _builtin_tool_icon(tid, fg)
+        b.setIcon(icon)
+        b.setIconSize(QSize(18, 18))
         _tool_btns[tid] = b
         tool_row1.addWidget(b)
     tool_row1.addStretch()
@@ -4419,19 +5535,52 @@ def launch_qt_ui() -> None:
     tool_row2 = QHBoxLayout()
     tool_row2.setSpacing(5)
     _TOOLS_ROW2 = [
-        ("Undo", "undo", "Undo  [Ctrl+Z]", "#9ca3af"),
-        ("Redo", "redo", "Redo  [Ctrl+Y]", "#9ca3af"),
+        ("undo", "Undo  [Ctrl+Z]", "#9ca3af", "↶"),
+        ("redo", "Redo  [Ctrl+Y]", "#9ca3af", "↷"),
     ]
-    for label, tid, tip, fg in _TOOLS_ROW2:
-        b = QPushButton(label)
+    for tid, tip, fg, _fallback_glyph in _TOOLS_ROW2:
+        b = QPushButton("")
         b.setToolTip(tip)
         b.setFixedSize(52, 28)
         b.setStyleSheet(_TOOL_BTN_CSS.format(fg=fg))
         b.setCheckable(False)
+        icon = _tool_icon(tid)
+        if icon is None:
+            icon = _builtin_tool_icon(tid, fg)
+        b.setIcon(icon)
+        b.setIconSize(QSize(16, 16))
         _tool_btns[tid] = b
         tool_row2.addWidget(b)
     tool_row2.addStretch()
     tc_lay.addLayout(tool_row2)
+
+    # Row 3: add-color picker (moved from Layer Controls)
+    add_color_row = QHBoxLayout()
+    add_color_row.setSpacing(6)
+    add_color_lbl = QLabel("Add Color")
+    add_color_lbl.setStyleSheet("color: #9ca3af; font-size: 11px;")
+    ft_add_color_combo = QComboBox()
+    ft_add_color_combo.setMinimumWidth(126)
+    ft_add_color_preview = QPushButton()
+    ft_add_color_preview.setFixedSize(22, 20)
+    ft_add_color_preview.setEnabled(False)
+    ft_add_color_preview.setStyleSheet(
+        "QPushButton { border: 1px solid #4b5563; border-radius: 4px; background: #14b86f; }"
+    )
+    ft_add_color_wheel_btn = QPushButton("")
+    ft_add_color_wheel_btn.setFixedSize(30, 20)
+    ft_add_color_wheel_btn.setToolTip("Open color wheel for selected ADD slot")
+    wheel_icon = _tool_icon("color_wheel")
+    if wheel_icon is not None:
+        ft_add_color_wheel_btn.setIcon(wheel_icon)
+        ft_add_color_wheel_btn.setIconSize(QSize(14, 14))
+    else:
+        ft_add_color_wheel_btn.setText("🎨")
+    add_color_row.addWidget(add_color_lbl)
+    add_color_row.addWidget(ft_add_color_combo, 1)
+    add_color_row.addWidget(ft_add_color_preview)
+    add_color_row.addWidget(ft_add_color_wheel_btn)
+    tc_lay.addLayout(add_color_row)
 
     _tool_btns["brush"].setChecked(True)
 
@@ -4529,14 +5678,7 @@ def launch_qt_ui() -> None:
         ("image",         "#6b7280", False),
     ]
 
-    _EYE_CSS = """
-        QPushButton {
-            border: none; background: transparent;
-            font-family: "Segoe UI", sans-serif; font-size: 13px; font-weight: 600;
-            color: #4b5563; padding: 0px;
-        }
-        QPushButton:checked { color: #60a5fa; }
-    """
+    # (eye icon + _EYE_BTN_CSS defined in helpers above)
     _LAYER_ROW_CSS_NORMAL = (
         "QFrame {{ background: transparent; border-radius: 4px; }}"
     )
@@ -4561,12 +5703,14 @@ def launch_qt_ui() -> None:
         rl.setSpacing(8)
 
         # visibility toggle
-        eye = QPushButton("V")
+        eye = QPushButton()
         eye.setToolTip(f"Toggle {layer_name} visibility")
         eye.setCheckable(True)
         eye.setChecked(True)
         eye.setFixedSize(22, 22)
-        eye.setStyleSheet(_EYE_CSS)
+        eye.setIcon(_eye_toggle_icon)
+        eye.setIconSize(QSize(18, 18))
+        eye.setStyleSheet(_EYE_BTN_CSS)
 
         # Color swatch.
         swatch = QLabel()
@@ -4624,18 +5768,39 @@ def launch_qt_ui() -> None:
     fta_lay.addWidget(_section_title("Actions"))
     fta_lay.addWidget(_sep())
 
-    ft_clear_btn = QPushButton("Clear Edits")
-    ft_clear_btn.setMinimumHeight(34)
-    fta_lay.addWidget(ft_clear_btn)
+    # ── Primary: Apply preview ────────────────────────────────────────────
+    ft_apply_btn = QPushButton("  ✔  Apply Fine-Tune (Preview)")
+    ft_apply_btn.setMinimumHeight(38)
+    ft_apply_btn.setStyleSheet(_BLUE_BTN_CSS)
+    fta_lay.addWidget(ft_apply_btn)
 
-    ft_save_btn = QPushButton("Apply + Save Fine-Tune")
-    ft_save_btn.setObjectName("green")
+    # ── Secondary: Save final fine-tune ───────────────────────────────────
+    ft_save_btn = QPushButton("  💾  Save Fine-Tune")
     ft_save_btn.setMinimumHeight(38)
+    ft_save_btn.setStyleSheet(_BLUE_BTN_CSS)
     fta_lay.addWidget(ft_save_btn)
 
+    ft_save_bar = QProgressBar()
+    ft_save_bar.setRange(0, 0)
+    ft_save_bar.setFixedHeight(3)
+    ft_save_bar.setTextVisible(False)
+    ft_save_bar.setVisible(False)
+    ft_save_bar.setStyleSheet(
+        "QProgressBar { background: #1f2937; border: none; border-radius: 2px; }"
+        "QProgressBar::chunk { background: #3b82f6; border-radius: 2px; }"
+    )
+    fta_lay.addWidget(ft_save_bar)
+
+    # ── Secondary: Clear ──────────────────────────────────────────────────
+    ft_clear_btn = QPushButton("✕  Clear Edits")
+    ft_clear_btn.setObjectName("danger")
+    ft_clear_btn.setMinimumHeight(30)
+    fta_lay.addWidget(ft_clear_btn)
+
+    # ── Status label ──────────────────────────────────────────────────────
     ft_status = QLabel("Run analysis first to enable fine-tuning")
-    ft_status.setObjectName("dimLabel")
     ft_status.setWordWrap(True)
+    ft_status.setStyleSheet("color: #60a5fa; font-size: 11px;")
     fta_lay.addWidget(ft_status)
 
     ft_layout.addWidget(ft_actions_card)
@@ -4685,10 +5850,13 @@ def launch_qt_ui() -> None:
             cp = _catalog_path()
             cp.parent.mkdir(parents=True, exist_ok=True)
             cp.write_text(json.dumps({"classes": class_catalog}, indent=2), encoding="utf-8")
+            _upload_ml_backend_shared_file(cp, object_name="class_catalog.json")
         except Exception:
             pass
 
     def _load_class_catalog_from_disk() -> None:
+        out_root = Path(out_edit.text().strip() or ".").expanduser().resolve()
+        _prefetch_ml_backend_assets(output_root=out_root)
         cp = _catalog_path()
         if not cp.exists():
             return
@@ -4721,18 +5889,23 @@ def launch_qt_ui() -> None:
     ctc.addWidget(_section_title("Classify Tools"))
     ctc.addWidget(_sep())
 
-    cls_combo_row = QHBoxLayout()
-    cls_combo_row.setSpacing(6)
+    # Hidden combo — kept as data backend for class tracking
     cls_combo = DownwardComboBox()
-    cls_combo_row.addWidget(cls_combo, 1)
-    cls_add_btn = QPushButton("+")
-    cls_add_btn.setToolTip("Add a new class label")
-    cls_add_btn.setFixedSize(28, 28)
-    cls_add_btn.setStyleSheet(
-        "QPushButton { font-size: 16px; font-weight: 700; padding: 0px; }"
+    cls_combo.hide()
+
+    # Read-only "active class" display
+    _cls_active_row = QHBoxLayout()
+    _cls_active_row.setSpacing(8)
+    _cls_active_swatch = QLabel()
+    _cls_active_swatch.setFixedSize(12, 12)
+    _cls_active_swatch.setStyleSheet("background: #34d399; border-radius: 6px;")
+    _cls_active_name = QLabel("—")
+    _cls_active_name.setStyleSheet(
+        "font-size: 12px; font-weight: 600; color: #e5e7eb; background: transparent;"
     )
-    cls_combo_row.addWidget(cls_add_btn)
-    ctc.addLayout(cls_combo_row)
+    _cls_active_row.addWidget(_cls_active_swatch)
+    _cls_active_row.addWidget(_cls_active_name, 1)
+    ctc.addLayout(_cls_active_row)
 
     cls_tool_row = QHBoxLayout()
     cls_tool_row.setSpacing(5)
@@ -4799,11 +5972,13 @@ def launch_qt_ui() -> None:
     cls_eye_btns: dict[str, QPushButton] = {}
     for layer_name, sw in [("classes", "#34d399"), ("segmentation", "#3a86ff"), ("image", "#6b7280")]:
         row = QHBoxLayout()
-        eye = QPushButton("V")
+        eye = QPushButton()
         eye.setCheckable(True)
         eye.setChecked(True)
         eye.setFixedSize(22, 22)
-        eye.setStyleSheet(_EYE_CSS)
+        eye.setIcon(_eye_toggle_icon)
+        eye.setIconSize(QSize(18, 18))
+        eye.setStyleSheet(_EYE_BTN_CSS)
         dot = QLabel()
         dot.setFixedSize(10, 10)
         dot.setStyleSheet(f"background: {sw}; border-radius: 5px;")
@@ -4836,40 +6011,78 @@ def launch_qt_ui() -> None:
     cac = QVBoxLayout(cls_action_card)
     cac.setContentsMargins(18, 16, 18, 18)
     cac.setSpacing(10)
-    cac.addWidget(_section_title("Classification Actions"))
+    cac.addWidget(_section_title("Actions"))
     cac.addWidget(_sep())
-    cls_clear_btn = QPushButton("Clear Classifications")
-    cls_clear_btn.setMinimumHeight(34)
-    cac.addWidget(cls_clear_btn)
-    cls_save_btn = QPushButton("Save Classifications")
-    cls_save_btn.setObjectName("green")
+
+    # ── Primary: Save ─────────────────────────────────────────────────────
+    cls_save_btn = QPushButton("  💾  Save Classifications")
     cls_save_btn.setMinimumHeight(38)
+    cls_save_btn.setStyleSheet(_BLUE_BTN_CSS)
     cac.addWidget(cls_save_btn)
 
+    cls_save_bar = QProgressBar()
+    cls_save_bar.setRange(0, 0)
+    cls_save_bar.setFixedHeight(3)
+    cls_save_bar.setTextVisible(False)
+    cls_save_bar.setVisible(False)
+    cls_save_bar.setStyleSheet(
+        "QProgressBar { background: #1f2937; border: none; border-radius: 2px; }"
+        "QProgressBar::chunk { background: #3b82f6; border-radius: 2px; }"
+    )
+    cac.addWidget(cls_save_bar)
+
+    # ── Secondary row: Clear  ·  Open ML Folder ───────────────────────────
+    _sec_row = QHBoxLayout()
+    _sec_row.setSpacing(8)
+    cls_clear_btn = QPushButton("✕  Clear")
+    cls_clear_btn.setObjectName("danger")
+    cls_clear_btn.setMinimumHeight(30)
+    _sec_row.addWidget(cls_clear_btn)
+    cls_open_ml_btn = QPushButton("📁  ML Folder")
+    cls_open_ml_btn.setObjectName("ghost")
+    cls_open_ml_btn.setMinimumHeight(30)
+    _sec_row.addWidget(cls_open_ml_btn)
+    cac.addLayout(_sec_row)
+
+    cac.addWidget(_sep())
+    cac.addWidget(_section_title("Train Model"))
+    cac.addWidget(_sep())
+
+    # ── Epochs row ────────────────────────────────────────────────────────
     cls_train_row = QHBoxLayout()
     cls_train_row.setSpacing(8)
-    cls_train_lbl = QLabel("epochs")
-    cls_train_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+    cls_train_lbl = QLabel("Epochs")
+    cls_train_lbl.setStyleSheet("color: #9ca3af; font-size: 12px;")
     cls_epochs_edit = QLineEdit("8")
-    cls_epochs_edit.setFixedWidth(58)
+    cls_epochs_edit.setFixedSize(52, 28)
     cls_epochs_edit.setPlaceholderText("8")
+    cls_epochs_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
     cls_train_row.addWidget(cls_train_lbl)
     cls_train_row.addWidget(cls_epochs_edit)
     cls_train_row.addStretch(1)
     cac.addLayout(cls_train_row)
 
-    cls_train_btn = QPushButton("Train Model From Saved Labels")
-    cls_train_btn.setObjectName("accent")
-    cls_train_btn.setMinimumHeight(36)
+    # ── Train button ──────────────────────────────────────────────────────
+    cls_train_btn = QPushButton("  ⚡  Train Model from Saved Labels")
+    cls_train_btn.setMinimumHeight(38)
+    cls_train_btn.setStyleSheet(_BLUE_BTN_CSS)
     cac.addWidget(cls_train_btn)
 
-    cls_open_ml_btn = QPushButton("Open ML Backend Folder")
-    cls_open_ml_btn.setMinimumHeight(32)
-    cac.addWidget(cls_open_ml_btn)
+    cls_train_bar = QProgressBar()
+    cls_train_bar.setRange(0, 100)
+    cls_train_bar.setValue(0)
+    cls_train_bar.setFixedHeight(3)
+    cls_train_bar.setTextVisible(False)
+    cls_train_bar.setStyleSheet(
+        "QProgressBar { background: #1f2937; border: none; border-radius: 2px; }"
+        "QProgressBar::chunk { background: #3b82f6; border-radius: 2px; }"
+    )
+    cac.addWidget(cls_train_bar)
 
+    # ── Status label ──────────────────────────────────────────────────────
     cls_status = QLabel("Run analysis first to enable classification")
-    cls_status.setObjectName("dimLabel")
     cls_status.setWordWrap(True)
+    cls_status.setStyleSheet("color: #60a5fa; font-size: 11px;")
     cac.addWidget(cls_status)
     cls_layout.addWidget(cls_action_card)
     cls_layout.addStretch()
@@ -4898,6 +6111,11 @@ def launch_qt_ui() -> None:
     for mw in (m1w, m2w, m3w, m4w):
         rc_lay.addWidget(mw, 0, Qt.AlignmentFlag.AlignTop)
     rc_lay.addStretch()
+
+    minio_console_btn = QPushButton("MinIO Console")
+    minio_console_btn.setObjectName("smallBtn")
+    minio_console_btn.setFixedWidth(120)
+    rc_lay.addWidget(minio_console_btn, 0, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
 
     open_out_btn = QPushButton("Open Folder")
     open_out_btn.setObjectName("smallBtn")
@@ -4938,6 +6156,13 @@ def launch_qt_ui() -> None:
         QTabBar::tab:last  { border-top-right-radius: 8px; }
     """)
 
+    step_hint = QLabel("")
+    step_hint.setWordWrap(True)
+    step_hint.setStyleSheet(
+        "padding: 8px 10px; border-radius: 7px; font-size: 12px; font-weight: 700;"
+    )
+    right_lay.addWidget(step_hint)
+
     # -- TAB 1: Previews -------------------------------------------------------
     preview_page = QWidget()
     preview_page.setStyleSheet("background: transparent;")
@@ -4960,7 +6185,7 @@ def launch_qt_ui() -> None:
     preview_grid.addWidget(count_lbl, 1, 0, 1, 2)
     pv_lay.addLayout(preview_grid, 1)
 
-    tabs.addTab(preview_page, "  Previews  ")
+    tabs.addTab(preview_page, "  Previews ○  ")
 
     # -- TAB 2: Fine-Tune (embedded editor canvas) ----------------------------
     embedded_editor = EmbeddedFineTuneEditor()
@@ -4972,8 +6197,7 @@ def launch_qt_ui() -> None:
     ft_tab_lay.setSpacing(0)
     ft_tab_lay.addWidget(embedded_editor, 1)
 
-    tabs.addTab(finetune_page, "  Fine-Tune  ")
-    tabs.setTabEnabled(1, False)  # disabled until analysis completes
+    tabs.addTab(finetune_page, "  Fine-Tune ○  ")
 
     # -- TAB 3: Classification (embedded classifier canvas) -------------------
     embedded_class_editor = EmbeddedClassifyEditor()
@@ -4985,8 +6209,7 @@ def launch_qt_ui() -> None:
     cls_tab_lay.setSpacing(0)
     cls_tab_lay.addWidget(embedded_class_editor, 1)
 
-    tabs.addTab(classify_page, "  Classify  ")
-    tabs.setTabEnabled(2, False)  # disabled until analysis completes
+    tabs.addTab(classify_page, "  Classify ○  ")
 
     right_lay.addWidget(tabs, 1)
 
@@ -5012,19 +6235,127 @@ def launch_qt_ui() -> None:
     train_worker_ref: dict = {"w": None}
     suggest_worker_ref: dict = {"w": None}
     class_session_ctx: dict = {}
+    workflow_state: dict[str, bool] = {
+        "analysis_done": False,
+        "finetune_saved": False,
+        "classification_saved": False,
+    }
+
+    def _refresh_step_dots() -> None:
+        tab_bar = tabs.tabBar()
+        for i in range(3):
+            tab_bar.setTabTextColor(i, QColor("#9ca3af"))
+
+        if not workflow_state["analysis_done"]:
+            tabs.setTabText(0, "  Previews [Ready]  ")
+            tabs.setTabText(1, "  Fine-Tune [Pending]  ")
+            tabs.setTabText(2, "  Classify [Pending]  ")
+            tab_bar.setTabTextColor(0, QColor("#93c5fd"))
+            step_hint.setText("Next step: run Analyze Image from the left panel.")
+            step_hint.setStyleSheet(
+                "background: rgba(59, 130, 246, 0.12); color: #dbeafe; "
+                "border: 1px solid #1e3a8a; padding: 8px 10px; border-radius: 7px; "
+                "font-size: 12px; font-weight: 600;"
+            )
+        elif not workflow_state["finetune_saved"]:
+            tabs.setTabText(0, "  Previews [Done]  ")
+            tabs.setTabText(1, "  Fine-Tune [Ready]  ")
+            tabs.setTabText(2, "  Classify [Pending]  ")
+            tab_bar.setTabTextColor(0, QColor("#22c55e"))
+            tab_bar.setTabTextColor(1, QColor("#60a5fa"))
+            step_hint.setText("Next step: open Fine-Tune, click Apply to preview, then Save to continue to Classify.")
+            step_hint.setStyleSheet(
+                "background: rgba(59, 130, 246, 0.12); color: #dbeafe; "
+                "border: 1px solid #1e3a8a; padding: 8px 10px; border-radius: 7px; "
+                "font-size: 12px; font-weight: 600;"
+            )
+        elif not workflow_state["classification_saved"]:
+            tabs.setTabText(0, "  Previews [Done]  ")
+            tabs.setTabText(1, "  Fine-Tune [Done]  ")
+            tabs.setTabText(2, "  Classify [Ready]  ")
+            tab_bar.setTabTextColor(0, QColor("#22c55e"))
+            tab_bar.setTabTextColor(1, QColor("#22c55e"))
+            tab_bar.setTabTextColor(2, QColor("#60a5fa"))
+            step_hint.setText("Next step: open Classify and click Save Classifications.")
+            step_hint.setStyleSheet(
+                "background: rgba(59, 130, 246, 0.12); color: #dbeafe; "
+                "border: 1px solid #1e3a8a; padding: 8px 10px; border-radius: 7px; "
+                "font-size: 12px; font-weight: 600;"
+            )
+        else:
+            tabs.setTabText(0, "  Previews [Done]  ")
+            tabs.setTabText(1, "  Fine-Tune [Done]  ")
+            tabs.setTabText(2, "  Classify [Done]  ")
+            tab_bar.setTabTextColor(0, QColor("#22c55e"))
+            tab_bar.setTabTextColor(1, QColor("#22c55e"))
+            tab_bar.setTabTextColor(2, QColor("#22c55e"))
+            step_hint.setText("Workflow complete: Analyze, Fine-Tune, and Classify are saved.")
+            step_hint.setStyleSheet(
+                "background: rgba(34, 197, 94, 0.14); color: #86efac; "
+                "border: 1px solid #166534; padding: 8px 10px; border-radius: 7px; "
+                "font-size: 12px; font-weight: 600;"
+            )
+
+    _refresh_step_dots()
+
+    def _hot_reload() -> None:
+        busy = (
+            (worker_ref["w"] is not None and worker_ref["w"].isRunning())
+            or (train_worker_ref["w"] is not None and train_worker_ref["w"].isRunning())
+            or (suggest_worker_ref["w"] is not None and suggest_worker_ref["w"].isRunning())
+        )
+        if busy:
+            QMessageBox.information(win, "Reload App", "Please wait for active tasks to finish before reloading.")
+            return
+        try:
+            subprocess.Popen([sys.executable, *sys.argv], cwd=str(Path.cwd()))
+            QApplication.instance().quit()
+        except Exception as exc:
+            QMessageBox.warning(win, "Reload App", f"Could not restart app: {exc}")
+
+    hot_reload_btn.clicked.connect(_hot_reload)
+    hot_reload_shortcut = QShortcut(QKeySequence("Ctrl+Shift+R"), win)
+    hot_reload_shortcut.activated.connect(_hot_reload)
 
     def _open_output_folder():
         out = out_edit.text().strip()
         if out and Path(out).exists():
             subprocess.Popen(f'explorer "{Path(out)}"')
 
+    def _open_minio_console_from_ui() -> None:
+        url = _minio_console_url()
+        if not url:
+            QMessageBox.information(
+                win,
+                "MinIO Console",
+                "MinIO console URL is not configured. Set MINIO_CONSOLE_URL or MinIO config first.",
+            )
+            return
+        if not _open_minio_console(force=True):
+            QMessageBox.warning(win, "MinIO Console", f"Could not open browser for:\n{url}")
+
+    minio_console_btn.clicked.connect(_open_minio_console_from_ui)
     open_out_btn.clicked.connect(_open_output_folder)
 
     # -- preview click → full viewer --
+    def _open_preview_popup(title: str, image_path: str) -> None:
+        items: list[tuple[str, str]] = []
+        for lbl in (seg_lbl, diag_lbl, count_lbl):
+            p = getattr(lbl, "_path", "")
+            t = getattr(lbl, "_title", "Preview")
+            if p:
+                items.append((str(t), str(p)))
+        if not items:
+            return
+        start_idx = 0
+        for i, (t, p) in enumerate(items):
+            if p == str(image_path):
+                start_idx = i
+                break
+        ImagePreviewDialog(items=items, start_index=start_idx, parent=win).exec()
+
     for lbl in (seg_lbl, diag_lbl, count_lbl):
-        lbl.clicked.connect(
-            lambda t, p: ImagePreviewDialog(t, p, win).exec()
-        )
+        lbl.clicked.connect(_open_preview_popup)
 
     def _update_previews(results):
         seg_lbl.set_image_path(str(results.get("overlay_path", "")))
@@ -5099,10 +6430,12 @@ def launch_qt_ui() -> None:
         progress.setRange(0, 100)
         progress.setValue(100)
         run_btn.setEnabled(True)
-        tabs.setTabEnabled(1, True)   # unlock Fine-Tune tab
-        tabs.setTabEnabled(2, True)   # unlock Classify tab
+        workflow_state["analysis_done"] = True
+        workflow_state["finetune_saved"] = False
+        workflow_state["classification_saved"] = False
+        _refresh_step_dots()
         ft_status.setText("Fine-tune ready — paint to add or remove rocks.")
-        cls_status.setText("Classification ready — assign class colours to grains.")
+        cls_status.setText("Classification available — save Fine-Tune first for corrected-mask workflow.")
         last_results.clear()
         last_results.update(results)
         raw_lbl.setText(str(results.get("raw_count", "—")))
@@ -5129,24 +6462,15 @@ def launch_qt_ui() -> None:
                 stem=str(results["stem"]),
                 basis=basis,
             )
-            embedded_class_editor.load_session(
-                image_path=Path(results["working_image_path"]),
-                mask_path=mask_for_review,
-                output_dir=class_out_dir,
-                stem=str(results["stem"]),
-                class_names=_class_names(),
-                class_colors=_class_colors(),
-            )
             class_session_ctx.clear()
             class_session_ctx.update(
                 {
                     "image_path": Path(results["working_image_path"]),
-                    "mask_path": Path(mask_for_review),
+                    "mask_path": Path(mask_for_review),  # replaced by corrected mask after fine-tune save
                     "class_out_dir": Path(class_out_dir),
                     "stem": str(results["stem"]),
                 }
             )
-            _start_class_suggestions()
         except Exception as exc:
             ft_status.setText(f"Could not load fine-tune session: {exc}")
             cls_status.setText(f"Could not load classify session: {exc}")
@@ -5197,6 +6521,11 @@ def launch_qt_ui() -> None:
         progress.setRange(0, 100)
         progress.setValue(1)
         status_lbl.setText("Processing…")
+        workflow_state["analysis_done"] = False
+        workflow_state["finetune_saved"] = False
+        workflow_state["classification_saved"] = False
+        _refresh_step_dots()
+        class_session_ctx.clear()
         w = SegWorker(img, out, model_edit.text().strip() or None,
                       bool(gpu_chk.isChecked()), diameter, msz, ef, mg,
                       grid_res, max_dim, cb)
@@ -5222,6 +6551,59 @@ def launch_qt_ui() -> None:
         if corrected_numbered:
             count_lbl.set_image_path(str(corrected_numbered))
         _on_editor_status(f"Fine-tune saved — corrected count: {payload.get('corrected_count')}")
+        try:
+            corrected_mask = payload.get("corrected_mask")
+            corrected_image = payload.get("image")
+            stem = str(class_session_ctx.get("stem") or last_results.get("stem") or "")
+            class_out_dir = Path(
+                class_session_ctx.get("class_out_dir")
+                or (Path(out_edit.text().strip() or ".").expanduser().resolve() / "ml_backend" / "classification" / stem)
+            )
+            class_out_dir.mkdir(parents=True, exist_ok=True)
+            if not corrected_mask or not corrected_image or not stem:
+                raise ValueError("Missing corrected fine-tune outputs.")
+            embedded_class_editor.load_session(
+                image_path=Path(str(corrected_image)),
+                mask_path=Path(str(corrected_mask)),
+                output_dir=class_out_dir,
+                stem=stem,
+                class_names=_class_names(),
+                class_colors=_class_colors(),
+            )
+            class_session_ctx.clear()
+            class_session_ctx.update(
+                {
+                    "image_path": Path(str(corrected_image)),
+                    "mask_path": Path(str(corrected_mask)),
+                    "class_out_dir": class_out_dir,
+                    "stem": stem,
+                }
+            )
+            workflow_state["finetune_saved"] = True
+            workflow_state["classification_saved"] = False
+            _refresh_step_dots()
+            cls_status.setText("Classification ready — loaded fine-tuned mask.")
+            _start_class_suggestions()
+        except Exception as exc:
+            cls_status.setText(f"Could not load classify session from fine-tune output: {exc}")
+
+    def _on_editor_applied(payload: dict):
+        cc = payload.get("corrected_count")
+        if cc is not None:
+            fine_lbl.setText(str(cc))
+        corrected_overlay = payload.get("corrected_overlay")
+        corrected_numbered = payload.get("corrected_numbered_overlay")
+        if corrected_overlay:
+            seg_lbl.set_image_path(str(corrected_overlay))
+        if corrected_numbered:
+            count_lbl.set_image_path(str(corrected_numbered))
+        workflow_state["finetune_saved"] = False
+        workflow_state["classification_saved"] = False
+        _refresh_step_dots()
+        ft_status.setText("Preview applied. Review overlays, then click Save Fine-Tune to continue.")
+        cls_status.setText("Waiting for Fine-Tune save.")
+        status_lbl.setText(f"Fine-tune preview applied — corrected count: {payload.get('corrected_count')}")
+        sbar.showMessage(status_lbl.text(), 5000)
 
     def _on_class_status(msg: str):
         status_lbl.setText(msg)
@@ -5234,18 +6616,24 @@ def launch_qt_ui() -> None:
             diag_lbl.set_image_path(str(overlay))
         labeled = payload.get("labeled_grains", 0)
         total = payload.get("total_grains", 0)
+        workflow_state["classification_saved"] = True
+        _refresh_step_dots()
         _on_class_status(f"Classification saved — labeled grains: {labeled}/{total}")
 
     def _on_train_progress(pct: int, msg: str):
         cls_status.setText(msg)
+        if 0 < pct <= 100:
+            cls_train_bar.setValue(pct)
         status_lbl.setText(msg)
         sbar.showMessage(msg, 5000)
 
     def _on_train_done(payload: dict):
         cls_train_btn.setEnabled(True)
+        cls_train_bar.setValue(100)
         run_dir = payload.get("run_dir")
         metrics = payload.get("metrics", {})
         best = float(metrics.get("best_val_acc", 0.0))
+        minio_msg = _minio_sync_status_message()
         cls_status.setText(f"Training complete — best val acc: {best:.3f}")
         sbar.showMessage("Training complete.", 6000)
         # Immediately refresh suggestions on the currently loaded image.
@@ -5253,11 +6641,12 @@ def launch_qt_ui() -> None:
         QMessageBox.information(
             win,
             "Training complete",
-            f"Model trained successfully.\n\nBest val acc: {best:.3f}\nRun folder:\n{run_dir}",
+            f"Model trained successfully.\n\nBest val acc: {best:.3f}\nRun folder:\n{run_dir}\n\n{minio_msg}",
         )
 
     def _on_train_failed(err_msg: str, tb: str):
         cls_train_btn.setEnabled(True)
+        cls_train_bar.setValue(0)
         cls_status.setText(f"Training failed: {err_msg}")
         train_log = Path(out_edit.text().strip() or ".") / "ml_backend" / "training_error.log"
         try:
@@ -5283,6 +6672,7 @@ def launch_qt_ui() -> None:
             QMessageBox.warning(win, "Training", "Epochs must be between 1 and 200.")
             return
         cls_train_btn.setEnabled(False)
+        cls_train_bar.setValue(0)
         cls_status.setText("Starting training backend...")
         tw = TrainWorker(out, epochs=epochs, use_gpu=bool(gpu_chk.isChecked()))
         tw.progress.connect(_on_train_progress)
@@ -5301,6 +6691,8 @@ def launch_qt_ui() -> None:
 
     run_btn.clicked.connect(_run)
     embedded_editor.status.connect(_on_editor_status)
+    embedded_editor.add_color_changed.connect(_on_add_color_changed)
+    embedded_editor.applied.connect(_on_editor_applied)
     embedded_editor.saved.connect(_on_editor_saved)
     embedded_class_editor.status.connect(_on_class_status)
     embedded_class_editor.saved.connect(_on_class_saved)
@@ -5314,6 +6706,60 @@ def launch_qt_ui() -> None:
         layer = "delete_rocks" if checked else "add_rocks"
         _select_edit_layer(layer)
     ft_mode_btn.toggled.connect(_toggle_mode_btn)
+
+    def _refresh_add_color_combo() -> None:
+        palette = embedded_editor.get_add_palette()
+        active_id = int(embedded_editor.active_add_color_id)
+        ft_add_color_combo.blockSignals(True)
+        ft_add_color_combo.clear()
+        for i, (r, g, b) in enumerate(palette, start=1):
+            ft_add_color_combo.addItem(f"Color {i}", i)
+            ft_add_color_combo.setItemData(i - 1, QColor(int(r), int(g), int(b)), Qt.ItemDataRole.DecorationRole)
+        if palette:
+            target_idx = max(0, min(len(palette) - 1, active_id - 1))
+            ft_add_color_combo.setCurrentIndex(target_idx)
+            rr, gg, bb = palette[target_idx]
+            ft_add_color_preview.setStyleSheet(
+                f"QPushButton {{ border: 1px solid #4b5563; border-radius: 4px; background: rgb({rr},{gg},{bb}); }}"
+            )
+        ft_add_color_combo.blockSignals(False)
+
+    def _on_add_color_combo_changed(index: int) -> None:
+        if index < 0:
+            return
+        color_id = int(ft_add_color_combo.itemData(index))
+        embedded_editor.set_active_add_color_id(color_id)
+
+    def _pick_custom_add_color() -> None:
+        color_id = int(ft_add_color_combo.currentData() or 1)
+        palette = embedded_editor.get_add_palette()
+        old = palette[max(0, min(len(palette) - 1, color_id - 1))]
+        chosen = QColorDialog.getColor(QColor(old[0], old[1], old[2]), win, f"Pick add color #{color_id}")
+        if not chosen.isValid():
+            return
+        embedded_editor.set_add_palette_color(
+            color_id,
+            (chosen.red(), chosen.green(), chosen.blue()),
+        )
+        _refresh_add_color_combo()
+        embedded_editor.set_active_add_color_id(color_id)
+
+    def _on_add_color_changed(color_id: int, rgb: object) -> None:
+        try:
+            rr, gg, bb = [int(x) for x in rgb]  # type: ignore[arg-type]
+        except Exception:
+            return
+        idx = max(0, int(color_id) - 1)
+        if 0 <= idx < ft_add_color_combo.count():
+            ft_add_color_combo.blockSignals(True)
+            ft_add_color_combo.setCurrentIndex(idx)
+            ft_add_color_combo.blockSignals(False)
+        ft_add_color_preview.setStyleSheet(
+            f"QPushButton {{ border: 1px solid #4b5563; border-radius: 4px; background: rgb({rr},{gg},{bb}); }}"
+        )
+
+    ft_add_color_combo.currentIndexChanged.connect(_on_add_color_combo_changed)
+    ft_add_color_wheel_btn.clicked.connect(_pick_custom_add_color)
 
     # brush slider
     def _update_brush(val: int) -> None:
@@ -5330,6 +6776,7 @@ def launch_qt_ui() -> None:
 
     # action buttons
     ft_clear_btn.clicked.connect(embedded_editor._clear_edits)
+    ft_apply_btn.clicked.connect(embedded_editor._apply_preview)
     ft_save_btn.clicked.connect(embedded_editor._save)
 
     # tool buttons
@@ -5348,9 +6795,8 @@ def launch_qt_ui() -> None:
         _tips = {
             "brush":    "Brush — drag to paint",
             "fill":     "Fill — click inside a rock to flood-fill",
-            "pick":     "Pick — click a rock to select its label",
+            "pick":     "Pick — in ADD mode, click an added rock to copy its color",
             "add_pt":   "Add Point — click to mark a new rock region",
-            "pan":      "Pan — drag to move the view",
             "deselect": "Deselect — click to clear selection",
         }
         ft_status.setText(_tips.get(tid, f"Tool: {tid}"))
@@ -5358,13 +6804,13 @@ def launch_qt_ui() -> None:
     for tid, b in _tool_btns.items():
         b.clicked.connect(lambda checked, t=tid: _select_ft_tool(t))
     embedded_editor._set_tool("brush")
+    _refresh_add_color_combo()
 
     # layer visibility toggles
     for layer_name, eye_btn in _layer_eye_btns.items():
         def _mk_toggle(ln: str, btn: QPushButton):
             def _toggle(checked: bool):
                 _layer_visibility[ln] = bool(checked)
-                btn.setText("V" if checked else "H")
                 btn.setToolTip(f"{'Hide' if checked else 'Show'} {ln}")
                 embedded_editor.set_layer_visible(ln, checked)
             return _toggle
@@ -5389,6 +6835,64 @@ def launch_qt_ui() -> None:
         cls_combo.setCurrentIndex(target_idx)
         cls_combo.blockSignals(False)
 
+    _cls_label_visibility: dict[int, bool] = {}
+
+    def _pick_class_color(class_id: int) -> None:
+        """Open a color dialog and update the class color in the catalog."""
+        if class_id < 0 or class_id >= len(class_catalog):
+            return
+        old = class_catalog[class_id].get("color", [128, 128, 128])
+        initial = QColor(old[0], old[1], old[2])
+        chosen = QColorDialog.getColor(initial, win, f"Pick color for class {class_id}")
+        if not chosen.isValid():
+            return
+        class_catalog[class_id]["color"] = [chosen.red(), chosen.green(), chosen.blue()]
+        _save_class_catalog_to_disk()
+        embedded_class_editor.set_class_catalog(_class_names(), _class_colors())
+        _rebuild_class_label_rows(active_id=class_id)
+
+    def _delete_class_by_id(class_id: int) -> None:
+        """Delete a specific class by its ID (called from per-row delete button)."""
+        if class_id <= 0 or class_id >= len(class_catalog):
+            return
+        class_name = str(class_catalog[class_id].get("name", f"class_{class_id}"))
+        reply = QMessageBox.question(
+            win,
+            "Delete Class Label",
+            f"Delete class '{class_name}'?\n\nAssigned grains will become unlabeled.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        embedded_class_editor.remove_class(class_id)
+        class_catalog.pop(class_id)
+        _save_class_catalog_to_disk()
+        embedded_class_editor.set_class_catalog(_class_names(), _class_colors())
+        new_active = min(class_id, len(class_catalog) - 1)
+        if new_active <= 0 and len(class_catalog) > 1:
+            new_active = 1
+        _refresh_class_combo(prefer_id=new_active)
+        _rebuild_class_label_rows(active_id=new_active)
+        embedded_class_editor.set_active_class(new_active)
+        cls_status.setText(f"Deleted class: {class_name}")
+
+    _CLS_ROW_NORMAL = "QFrame { background: transparent; border-radius: 4px; }"
+    _CLS_ROW_ACTIVE = "QFrame { background: #1e293b; border: 1px solid #2563eb; border-radius: 4px; }"
+    _CLS_DEL_CSS = """
+        QPushButton {
+            border: none; background: transparent; color: #6b7280;
+            font-size: 13px; font-weight: 600; padding: 0px;
+        }
+        QPushButton:hover { color: #ef4444; }
+    """
+    _CLS_SWATCH_CSS = """
+        QPushButton {{
+            background: rgb({r}, {g}, {b}); border-radius: 6px; border: none;
+        }}
+        QPushButton:hover {{ border: 1px solid #e5e7eb; }}
+    """
+
     def _rebuild_class_label_rows(active_id: int | None = None) -> None:
         nonlocal cls_labels_box
         while cls_labels_box.count():
@@ -5399,30 +6903,59 @@ def launch_qt_ui() -> None:
         current_id = int(active_id if active_id is not None else (int(cls_combo.currentData()) if cls_combo.count() else 1))
         for cid, (nm, clr) in enumerate(zip(_class_names(), _class_colors())):
             row = QFrame()
-            row.setFixedHeight(28)
-            row.setStyleSheet("QFrame { background: transparent; border-radius: 4px; }")
+            row.setFixedHeight(30)
+            row.setStyleSheet(_CLS_ROW_ACTIVE if cid == current_id else _CLS_ROW_NORMAL)
+            row.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
             rl = QHBoxLayout(row)
             rl.setContentsMargins(4, 2, 4, 2)
-            rl.setSpacing(6)
-            pick = QPushButton("●")
-            pick.setCheckable(True)
-            pick.setChecked(cid == current_id)
-            pick.setFixedSize(20, 20)
-            pick.setStyleSheet("""
-                QPushButton { border: none; color: #4b5563; background: transparent; font-size: 10px; }
-                QPushButton:checked { color: #60a5fa; }
-            """)
-            sw = QLabel()
-            sw.setFixedSize(10, 10)
-            sw.setStyleSheet(f"background: rgb({clr[0]}, {clr[1]}, {clr[2]}); border-radius: 5px;")
+            rl.setSpacing(5)
+
+            # Eye toggle (visibility per class)
+            eye = QPushButton()
+            eye.setCheckable(True)
+            eye.setChecked(_cls_label_visibility.get(cid, True))
+            eye.setFixedSize(22, 22)
+            eye.setIcon(_eye_toggle_icon)
+            eye.setIconSize(QSize(16, 16))
+            eye.setStyleSheet(_EYE_BTN_CSS)
+            eye.setToolTip(f"Toggle visibility of '{nm}'")
+            _cid_eye = cid  # capture
+            def _mk_eye_toggle(_cid):
+                def _t(checked):
+                    _cls_label_visibility[_cid] = checked
+                return _t
+            eye.toggled.connect(_mk_eye_toggle(cid))
+
+            # Color swatch (clickable → color picker)
+            sw = QPushButton()
+            sw.setFixedSize(12, 12)
+            sw.setStyleSheet(_CLS_SWATCH_CSS.format(r=clr[0], g=clr[1], b=clr[2]))
+            sw.setToolTip("Click to change color")
+            sw.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+            sw.clicked.connect(lambda _=False, _cid=cid: _pick_class_color(_cid))
+
+            # Name label
             lbl = QLabel(str(nm))
-            lbl.setStyleSheet("font-size: 11px; color: #c5cad3;")
-            rl.addWidget(pick)
+            lbl.setStyleSheet("font-size: 11px; color: #c5cad3; background: transparent;")
+
+            rl.addWidget(eye)
             rl.addWidget(sw)
             rl.addWidget(lbl, 1)
+
+            # Delete button (skip for 'unlabeled' — cid 0)
+            if cid > 0:
+                del_btn = QPushButton("×")
+                del_btn.setFixedSize(20, 20)
+                del_btn.setStyleSheet(_CLS_DEL_CSS)
+                del_btn.setToolTip(f"Delete '{nm}'")
+                del_btn.clicked.connect(lambda _=False, _cid=cid: _delete_class_by_id(_cid))
+                rl.addWidget(del_btn)
+
             cls_labels_box.addWidget(row)
-            cls_label_btns[cid] = pick
-            pick.clicked.connect(lambda checked=False, class_id=cid: embedded_class_editor.set_active_class(class_id))
+            cls_label_btns[cid] = eye  # track by cid
+
+            # Click row → select class (clicking on name area)
+            row.mousePressEvent = (lambda _cid: lambda e: embedded_class_editor.set_active_class(_cid))(cid)
 
     def _clear_layout_widgets(layout) -> None:
         while layout.count():
@@ -5497,6 +7030,35 @@ def launch_qt_ui() -> None:
         embedded_class_editor.set_active_class(len(class_catalog) - 1)
         cls_status.setText(f"Added class: {normalized}")
 
+    def _delete_class_label() -> None:
+        if len(class_catalog) <= 1 or cls_combo.count() <= 0:
+            return
+        class_id = int(cls_combo.currentData()) if cls_combo.currentData() is not None else -1
+        if class_id <= 0 or class_id >= len(class_catalog):
+            QMessageBox.information(win, "Delete Class", "Select a non-default class to delete.")
+            return
+        class_name = str(class_catalog[class_id].get("name", f"class_{class_id}"))
+        reply = QMessageBox.question(
+            win,
+            "Delete Class Label",
+            f"Delete class '{class_name}'?\n\nAssigned grains will become unlabeled.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if reply != QMessageBox.StandardButton.Yes:
+            return
+        embedded_class_editor.remove_class(class_id)
+        class_catalog.pop(class_id)
+        _save_class_catalog_to_disk()
+        embedded_class_editor.set_class_catalog(_class_names(), _class_colors())
+        new_active = min(class_id, len(class_catalog) - 1)
+        if new_active <= 0 and len(class_catalog) > 1:
+            new_active = 1
+        _refresh_class_combo(prefer_id=new_active)
+        _rebuild_class_label_rows(active_id=new_active)
+        embedded_class_editor.set_active_class(new_active)
+        cls_status.setText(f"Deleted class: {class_name}")
+
     def _set_class_tool(tid: str) -> None:
         if tid in ("undo", "redo"):
             if tid == "undo":
@@ -5514,17 +7076,27 @@ def launch_qt_ui() -> None:
     for tid, b in cls_tool_btns.items():
         b.clicked.connect(lambda checked, t=tid: _set_class_tool(t))
 
+    def _update_active_class_display(class_id: int) -> None:
+        names = _class_names()
+        colors = _class_colors()
+        nm = names[class_id] if 0 <= class_id < len(names) else str(class_id)
+        clr = colors[class_id] if 0 <= class_id < len(colors) else (128, 128, 128)
+        _cls_active_swatch.setStyleSheet(
+            f"background: rgb({clr[0]}, {clr[1]}, {clr[2]}); border-radius: 6px;"
+        )
+        _cls_active_name.setText(str(nm).title())
+
     def _on_class_combo_changed(index: int) -> None:
         if index < 0:
             return
         class_id = int(cls_combo.itemData(index))
         embedded_class_editor.set_active_class(class_id)
-        names = _class_names()
-        name = names[class_id] if 0 <= class_id < len(names) else str(class_id)
-        cls_status.setText(f"Active class: {name}")
+        _update_active_class_display(class_id)
+        cls_status.setText(f"Active class: {_class_names()[class_id] if class_id < len(_class_names()) else class_id}")
     cls_combo.currentIndexChanged.connect(_on_class_combo_changed)
 
     def _on_editor_class_changed(class_id: int) -> None:
+        _update_active_class_display(class_id)
         for i in range(cls_combo.count()):
             if int(cls_combo.itemData(i)) == int(class_id):
                 if cls_combo.currentIndex() != i:
@@ -5532,7 +7104,6 @@ def launch_qt_ui() -> None:
                 _rebuild_class_label_rows(active_id=class_id)
                 return
     embedded_class_editor.class_changed.connect(_on_editor_class_changed)
-    cls_add_btn.clicked.connect(_add_class_label)
     cls_add_btn_2.clicked.connect(_add_class_label)
 
     def _on_class_brush(v: int) -> None:
@@ -5546,7 +7117,6 @@ def launch_qt_ui() -> None:
     for ln, eye in cls_eye_btns.items():
         def _mk_cls_toggle(layer_name: str, btn: QPushButton):
             def _toggle(checked: bool):
-                btn.setText("V" if checked else "H")
                 embedded_class_editor.set_layer_visible(layer_name, checked)
             return _toggle
         eye.toggled.connect(_mk_cls_toggle(ln, eye))
@@ -5597,6 +7167,7 @@ def main() -> None:
         help="Optional Wolman-style resampling grid size in pixels for second output.",
     )
     args = parser.parse_args()
+    _bootstrap_minio_runtime()
 
     if args.napari_review:
         if not args.review_image or not args.review_mask or not args.review_output_dir or not args.review_stem:
@@ -5673,4 +7244,10 @@ def main() -> None:
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except Exception as e:
+        import traceback
+        print("An error occurred:\n")
+        traceback.print_exc()
+        raise
