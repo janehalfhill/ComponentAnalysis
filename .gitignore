@@ -1,4 +1,19 @@
-# Local MinIO config and secrets (never commit credentials)
+﻿# Local MinIO config and secrets (never commit credentials)
 config/minio.local.json
 secrets/
 
+# Python virtual environments
+.venv/
+venv/
+.napari311/
+
+# Python cache/bytecode artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Generated ML/app outputs and local datasets
+rock_outputs/
+
+# Local working copy of upstream imagegrains package/models
+imagegrains/
