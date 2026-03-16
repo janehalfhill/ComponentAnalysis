@@ -4,9 +4,14 @@ This project segments volcanic thin-section images, supports manual fine-tuning,
 
 ## Repo Areas
 
-- `rock_image_visualizer.py`: main app/CLI entry point (UI and batch/CLI processing).
-- `app/napari_review_tool.py`: Napari add/delete correction tool.
-- `tools/dataset_tools/build_geologist_dataset.py`: builds geologist labeling dataset from `rock_outputs`.
+- `src/component_analysis/app/rock_image_visualizer.py`: canonical app/CLI implementation.
+- `src/component_analysis/app/napari_review_tool.py`: canonical Napari review implementation.
+- `src/component_analysis/ml/backend_pipeline.py`: classifier dataset/train/inference backend.
+- `src/component_analysis/storage/minio_storage.py`: MinIO integration implementation.
+- `src/component_analysis/imagegrains/`: packaged ImageGrains modules used by app/CLI.
+- `rock_image_visualizer.py`: compatibility entrypoint wrapper at repo root.
+- `app/rock_image_visualizer.py`: compatibility wrapper forwarding to root entrypoint.
+- `app/napari_review_tool.py`: compatibility wrapper forwarding to packaged module.
 - `rock_outputs/`: generated outputs per sample.
 - `geology_dataset/`: geologist-facing dataset and labeling folders.
 
@@ -82,6 +87,58 @@ For each sample in `rock_outputs/<sample_id>/`, the pipeline stores:
 - Avoid changing the geologist class folder names unless you also migrate existing labeled sets.
 - `build_geologist_dataset.py` currently recreates `geology_dataset/unlabeled/` on each run.
 - Prefer backward-compatible changes to output file naming because downstream review steps rely on it.
+
+## ML Backend Training (v1)
+
+The in-app classifier training flow now uses a shared backend in `ml_backend_pipeline.py`.
+Use `rock_image_visualizer.py` as the canonical entrypoint.
+`app/rock_image_visualizer.py` is a compatibility wrapper that forwards to the root entrypoint.
+
+### What changed
+
+- grouped train/val split by `sample_id` (prevents same-image leakage)
+- dataset manifest generation (`dataset_manifest.json`)
+- split manifest + split hash per run (`split_manifest.json`)
+- class-imbalance handling (class weights + weighted sampler)
+- transfer learning (`resnet18` pretrained) with warmup then full fine-tune
+- train augmentations and deterministic val transforms
+- early stopping + LR scheduler (`ReduceLROnPlateau`)
+- richer metrics (`macro_f1`, per-class precision/recall/F1, confusion matrix)
+- thresholded inference (low-confidence predictions route to `unlabeled`)
+- run reproducibility fields (seed/config/split hash in `metrics.json`)
+- run registry append file (`rock_outputs/ml_backend/training/registry.jsonl`)
+
+### Main artifacts
+
+Each training run writes to `rock_outputs/ml_backend/training/runs/run_<timestamp>/`:
+
+- `best_model.pt`
+- `metrics.json`
+- `split_manifest.json`
+
+Dataset build writes to `rock_outputs/ml_backend/training/datasets/dataset_<timestamp>/`:
+
+- `dataset_summary.json`
+- `dataset_manifest.json`
+- `images/<class_name>/*.png`
+
+### Segmentation eval report CLI (ImageGrains bridge)
+
+You can now generate a scriptable segmentation evaluation report from ImageGrains:
+
+```powershell
+python -m imagegrains `
+  --eval_img_dir "C:\path\to\images" `
+  --eval_lbl_dir "C:\path\to\labels" `
+  --eval_pred_dir "C:\path\to\predictions" `
+  --eval_out_dir "C:\path\to\report_out" `
+  --eval_id "run_001"
+```
+
+This writes:
+
+- `<eval_id>_eval_res.pkl`
+- `<eval_id>_summary.json`
 
 ## MinIO Storage Integration (Draft)
 

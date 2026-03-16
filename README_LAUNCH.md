@@ -144,6 +144,34 @@ Training artifacts are uploaded under:
 - `images/__ml_backend/latest_run.json`
 - `images/__ml_backend/best_model.pt`
 
+## 11b) Shared team dataset (VolcAshDB / particles)
+
+To make the dataset usable by all users without committing large image files into git:
+
+1. Launch app:
+
+```powershell
+python .\rock_image_visualizer.py --ui
+```
+
+2. In UI menu, go to:
+
+`ML Backend -> Setup Shared Dataset for Team...`
+
+3. Choose one of:
+- `Use Local Folder` (recommended if you already have a network/shared folder)
+- `Download from Figshare` (uses direct archive URL; can be edited in prompt)
+
+4. Then train from shared data:
+
+`ML Backend -> Train from Shared Dataset`
+
+App writes the shared dataset pointer to:
+
+- `rock_outputs\ml_backend\shared_dataset_registry.json`
+
+You can copy this registry file (or set `ROCK_SHARED_DATASET_PATH`) on other machines so everyone trains on the same dataset path/version.
+
 ## 12) Next-time quick start
 
 ```powershell
