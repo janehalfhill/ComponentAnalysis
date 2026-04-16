@@ -70,9 +70,11 @@ from component_analysis.imagegrains.segmentation_helper import predict_single_im
 from component_analysis.ml.backend_pipeline import (
     build_ml_dataset_from_classifications as _ml_build_dataset,
     build_ml_dataset_from_labeled_images as _ml_build_labeled_image_dataset,
+    build_ml_dataset_from_volcash_metadata as _ml_build_volcash_dataset,
     predict_classes_from_checkpoint as _ml_predict_from_checkpoint,
     train_classifier_from_dataset as _ml_train_dataset,
 )
+from component_analysis.ml.interpretability import explain_grain_from_mask
 
 try:
     from component_analysis.storage.minio_storage import (
@@ -1205,7 +1207,7 @@ def _train_classifier_from_dataset(
 
 def train_ml_backend(
     output_root: Path,
-    epochs: int = 8,
+    epochs: int = 20,
     use_gpu: bool = True,
     progress_cb: Callable[[int, str], None] | None = None,
 ) -> dict:
@@ -1288,11 +1290,19 @@ def train_ml_backend(
 def train_ml_backend_from_labeled_images(
     output_root: Path,
     images_root: Path,
-    epochs: int = 8,
+    epochs: int = 20,
     use_gpu: bool = True,
     progress_cb: Callable[[int, str], None] | None = None,
+    require_metadata_csv: bool = False,
 ) -> dict:
-    """Train classifier from an external image folder with labels in filenames."""
+    """Train classifier from external data.
+
+    Preferred behavior: if a VolcAsh metadata CSV is found, use it to map
+    filenames -> main class labels.
+
+    If require_metadata_csv=True and metadata is missing, this raises a clear
+    error instead of falling back to filename-token labels.
+    """
     output_root = Path(output_root).expanduser().resolve()
     images_root = Path(images_root).expanduser().resolve()
     ml_root = output_root / "ml_backend"
@@ -1317,12 +1327,45 @@ def train_ml_backend_from_labeled_images(
         mapped = 2 + int(round(28.0 * (max(0, min(100, int(pct))) / 100.0)))
         _notify(mapped, msg)
 
-    ds_summary = _ml_build_labeled_image_dataset(
-        image_root=images_root,
-        dataset_root=dataset_dir,
-        image_size=128,
-        progress_cb=_dataset_cb,
-    )
+    metadata_candidates = [
+        images_root / "Particle_features.csv",
+        images_root / "particle_features.csv",
+        images_root.parent / "Particle_features.csv",
+        images_root.parent / "particle_features.csv",
+        REPO_ROOT / "Particle_features.csv",
+        REPO_ROOT / "particle_features.csv",
+    ]
+    try:
+        metadata_candidates.extend(sorted(images_root.rglob("Particle_features.csv")))
+    except Exception:
+        pass
+    meta_csv = next((p for p in metadata_candidates if p.exists() and p.is_file()), None)
+
+    if meta_csv is not None:
+        _notify(2, f"Found metadata CSV: {meta_csv.name}. Building labeled dataset from metadata...")
+        ds_summary = _ml_build_volcash_dataset(
+            image_root=images_root,
+            metadata_csv=meta_csv,
+            dataset_root=dataset_dir,
+            image_size=128,
+            progress_cb=_dataset_cb,
+            exclude_mixed_samples=True,
+            min_confidence_for_hard_label=0.75,
+        )
+        training_source = "volcash_metadata_csv"
+    else:
+        if require_metadata_csv:
+            raise RuntimeError(
+                "Particle_features.csv not found for shared dataset training. "
+                "Place the CSV in the shared dataset folder (or parent), or in the project root."
+            )
+        ds_summary = _ml_build_labeled_image_dataset(
+            image_root=images_root,
+            dataset_root=dataset_dir,
+            image_size=128,
+            progress_cb=_dataset_cb,
+        )
+        training_source = "external_labeled_images"
     _notify(32, "External dataset ready. Starting model training...")
 
     def _train_cb(pct: int, msg: str) -> None:
@@ -1348,8 +1391,9 @@ def train_ml_backend_from_labeled_images(
     )
 
     latest = {
-        "training_source": "external_labeled_images",
+        "training_source": training_source,
         "external_images_root": str(images_root),
+        "metadata_csv": str(meta_csv) if meta_csv is not None else "",
         "ml_root": str(ml_root),
         "dataset_dir": str(dataset_dir),
         "run_dir": str(run_dir),
@@ -4216,6 +4260,7 @@ def launch_qt_ui() -> None:
         saved = Signal(object)
         status = Signal(str)
         class_changed = Signal(int)
+        grain_picked = Signal(int)  # label_id when user picks a grain (pick tool)
 
         def __init__(self, parent: QWidget | None = None):
             super().__init__(parent)
@@ -4231,6 +4276,7 @@ def launch_qt_ui() -> None:
             self.active_class: int = 1
             self.tool: str = "brush"
             self.brush: int = 12
+            self.opacity: float = 0.45
             self.show_image = True
             self.show_segmentation = True
             self.show_classes = True
@@ -4280,6 +4326,10 @@ def launch_qt_ui() -> None:
         def _request_redraw(self) -> None:
             if not self._timer.isActive():
                 self._timer.start(16)
+
+        def set_opacity(self, value: float) -> None:
+            self.opacity = float(max(0.0, min(1.0, value)))
+            self._request_redraw()
 
         def _push_undo(self) -> None:
             if self.grain_classes is None:
@@ -4450,7 +4500,8 @@ def launch_qt_ui() -> None:
                 if np.any(fg) and self.class_colors:
                     palette = np.array(self.class_colors, dtype=np.uint8)
                     tint = palette[np.clip(class_ids, 0, palette.shape[0] - 1)]
-                    img[fg] = (0.52 * img[fg] + 0.48 * tint[fg]).astype(np.uint8)
+                    a = float(max(0.0, min(1.0, self.opacity)))
+                    img[fg] = ((1.0 - a) * img[fg] + a * tint[fg]).astype(np.uint8)
             h, w = img.shape[:2]
             qimg = QImage(img.data, w, h, 3 * w, QImage.Format.Format_RGB888).copy()
             self._rendered_pm = QPixmap.fromImage(qimg)
@@ -4572,6 +4623,7 @@ def launch_qt_ui() -> None:
                 if lbl > 0:
                     cid = int(self.grain_classes[lbl])
                     self.set_active_class(cid)
+                    self.grain_picked.emit(lbl)
                 return
             if self.tool in ("fill", "add_pt"):
                 lbl = int(self.labels[y, x])
@@ -4756,6 +4808,7 @@ def launch_qt_ui() -> None:
                 "images_root": images_root,
                 "epochs": int(epochs),
                 "use_gpu": bool(use_gpu),
+                "require_metadata_csv": False,
             }
 
         def run(self):
@@ -4771,6 +4824,7 @@ def launch_qt_ui() -> None:
                     epochs=int(kw["epochs"]),
                     use_gpu=bool(kw["use_gpu"]),
                     progress_cb=_cb,
+                    require_metadata_csv=bool(kw.get("require_metadata_csv", False)),
                 )
                 self.finished_ok.emit(payload)
             except Exception as exc:
@@ -4905,6 +4959,50 @@ def launch_qt_ui() -> None:
             except Exception as exc:
                 self.failed.emit(str(exc), traceback.format_exc())
 
+    class ExplainWorker(QThread):
+        progress = Signal(int, str)
+        finished_ok = Signal(object)
+        failed = Signal(str, str)
+
+        def __init__(
+            self,
+            image_path: Path,
+            mask_path: Path,
+            label_id: int,
+            checkpoint_path: Path,
+            output_dir: Path,
+            class_names: list[str],
+            use_gpu: bool,
+        ):
+            super().__init__()
+            self._kw = {
+                "image_path": image_path,
+                "mask_path": mask_path,
+                "label_id": int(label_id),
+                "checkpoint_path": checkpoint_path,
+                "output_dir": output_dir,
+                "class_names": list(class_names),
+                "use_gpu": bool(use_gpu),
+            }
+
+        def run(self):
+            kw = self._kw
+            try:
+                self.progress.emit(10, "Extracting grain crop...")
+                result = explain_grain_from_mask(
+                    image_path=Path(kw["image_path"]),
+                    mask_path=Path(kw["mask_path"]),
+                    label_id=kw["label_id"],
+                    checkpoint_path=Path(kw["checkpoint_path"]),
+                    output_dir=Path(kw["output_dir"]),
+                    class_names=kw["class_names"],
+                    use_gpu=kw["use_gpu"],
+                )
+                self.progress.emit(100, "Done.")
+                self.finished_ok.emit(result if result else {})
+            except Exception as exc:
+                self.failed.emit(str(exc), traceback.format_exc())
+
     # Tiny builder helpers
     def _card() -> QFrame:
         f = QFrame()
@@ -5024,6 +5122,7 @@ def launch_qt_ui() -> None:
     menu_bar = win.menuBar()
     file_menu = menu_bar.addMenu("File")
     ml_menu = menu_bar.addMenu("ML Backend")
+    act_open_saved_finetune = ml_menu.addAction("Open Saved Fine-Tune Session...")
     act_open_saved_session = ml_menu.addAction("Open Saved Classify Session...")
     act_train_saved_data = ml_menu.addAction("Train from Saved Data...")
     act_train_external_data = ml_menu.addAction("Train from External Dataset Folder...")
@@ -5211,6 +5310,11 @@ def launch_qt_ui() -> None:
         QPushButton:disabled { background: #1e3a5f; color: #4b5563; }
     """)
     ac_lay.addWidget(run_btn)
+
+    an_next_btn = QPushButton("  ➜  Next Step: Fine-Tune")
+    an_next_btn.setObjectName("ghost")
+    an_next_btn.setMinimumHeight(32)
+    ac_lay.addWidget(an_next_btn)
 
     progress = QProgressBar()
     progress.setRange(0, 100)
@@ -5599,6 +5703,11 @@ def launch_qt_ui() -> None:
     ft_save_btn.setStyleSheet(_BLUE_BTN_CSS)
     fta_lay.addWidget(ft_save_btn)
 
+    ft_next_btn = QPushButton("  ➜  Next Step: Classify (without save)")
+    ft_next_btn.setObjectName("ghost")
+    ft_next_btn.setMinimumHeight(32)
+    fta_lay.addWidget(ft_next_btn)
+
     ft_save_bar = QProgressBar()
     ft_save_bar.setRange(0, 0)
     ft_save_bar.setFixedHeight(3)
@@ -5761,6 +5870,21 @@ def launch_qt_ui() -> None:
     cls_brush_row.addWidget(cls_brush_slider, 1)
     cls_brush_row.addWidget(cls_brush_val)
     ctc.addLayout(cls_brush_row)
+
+    cls_opacity_row = QHBoxLayout()
+    cls_opacity_row.setSpacing(8)
+    cls_opacity_lbl = QLabel("overlay opacity")
+    cls_opacity_lbl.setStyleSheet("color: #6b7280; font-size: 11px;")
+    cls_opacity_slider = QSlider(Qt.Orientation.Horizontal)
+    cls_opacity_slider.setRange(0, 100)
+    cls_opacity_slider.setValue(45)
+    cls_opacity_val = QLabel("0.45")
+    cls_opacity_val.setStyleSheet("color: #e5e7eb; font-size: 11px; font-weight: 700;")
+    cls_opacity_val.setFixedWidth(34)
+    cls_opacity_row.addWidget(cls_opacity_lbl)
+    cls_opacity_row.addWidget(cls_opacity_slider, 1)
+    cls_opacity_row.addWidget(cls_opacity_val)
+    ctc.addLayout(cls_opacity_row)
     cls_layout.addWidget(cls_tool_card)
 
     cls_layer_card = _card()
@@ -5847,6 +5971,15 @@ def launch_qt_ui() -> None:
     _sec_row.addWidget(cls_open_ml_btn)
     cac.addLayout(_sec_row)
 
+    # ── Explain: Why this class? (Grad-CAM) ─────────────────────────────
+    cls_explain_btn = QPushButton("  🔍  Why this class? (Explain)")
+    cls_explain_btn.setToolTip(
+        "Pick a grain with the Pick tool [P], then click here to see what the model focused on (Grad-CAM)."
+    )
+    cls_explain_btn.setObjectName("ghost")
+    cls_explain_btn.setMinimumHeight(30)
+    cac.addWidget(cls_explain_btn)
+
     cac.addWidget(_sep())
     cac.addWidget(_section_title("Train Model"))
     cac.addWidget(_sep())
@@ -5856,9 +5989,9 @@ def launch_qt_ui() -> None:
     cls_train_row.setSpacing(8)
     cls_train_lbl = QLabel("Epochs")
     cls_train_lbl.setStyleSheet("color: #9ca3af; font-size: 12px;")
-    cls_epochs_edit = QLineEdit("8")
+    cls_epochs_edit = QLineEdit("20")
     cls_epochs_edit.setFixedSize(52, 28)
-    cls_epochs_edit.setPlaceholderText("8")
+    cls_epochs_edit.setPlaceholderText("20")
     cls_epochs_edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
     cls_train_row.addWidget(cls_train_lbl)
     cls_train_row.addWidget(cls_epochs_edit)
@@ -6037,6 +6170,8 @@ def launch_qt_ui() -> None:
     worker_ref: dict = {"w": None}
     train_worker_ref: dict = {"w": None}
     suggest_worker_ref: dict = {"w": None}
+    explain_worker_ref: dict = {"w": None}
+    last_picked_grain_ref: dict = {"label_id": 0}
     shared_setup_worker_ref: dict = {"w": None}
     train_progress_dialog_ref: dict = {"d": None, "bar": None, "msg": None, "pct": None}
     class_session_ctx: dict = {}
@@ -6068,7 +6203,7 @@ def launch_qt_ui() -> None:
             tabs.setTabText(2, "  Classify [Pending]  ")
             tab_bar.setTabTextColor(0, QColor("#22c55e"))
             tab_bar.setTabTextColor(1, QColor("#60a5fa"))
-            step_hint.setText("Next step: open Fine-Tune, click Apply to preview, then Save to continue to Classify.")
+            step_hint.setText("Next step: Fine-Tune, then use 'Next Step: Classify' (save is optional).")
             step_hint.setStyleSheet(
                 "background: rgba(59, 130, 246, 0.12); color: #dbeafe; "
                 "border: 1px solid #1e3a8a; padding: 8px 10px; border-radius: 7px; "
@@ -6108,6 +6243,7 @@ def launch_qt_ui() -> None:
             (worker_ref["w"] is not None and worker_ref["w"].isRunning())
             or (train_worker_ref["w"] is not None and train_worker_ref["w"].isRunning())
             or (suggest_worker_ref["w"] is not None and suggest_worker_ref["w"].isRunning())
+            or (explain_worker_ref["w"] is not None and explain_worker_ref["w"].isRunning())
             or (shared_setup_worker_ref["w"] is not None and shared_setup_worker_ref["w"].isRunning())
         )
         if busy:
@@ -6204,6 +6340,7 @@ def launch_qt_ui() -> None:
                 cls_status.setText("No trained model yet. Train once, then suggestions will auto-appear.")
                 return
             try:
+                class_session_ctx["ai_payload"] = payload
                 suggested = np.asarray(payload.get("grain_classes"))
                 embedded_class_editor.load_session(
                     image_path=Path(class_session_ctx["image_path"]),
@@ -6217,8 +6354,15 @@ def launch_qt_ui() -> None:
                 avg_conf = float(payload.get("avg_confidence", 0.0))
                 sug_n = int(payload.get("suggested_count", 0))
                 total_n = int(payload.get("total_labels", 0))
+                temp_main = float(payload.get("temperature_main", 1.0))
+                subtype_suggestions = payload.get("crystal_subtype_suggestions", {}) or {}
+                subtype_n = int(len(subtype_suggestions))
                 cls_status.setText(
-                    f"AI suggestions loaded: {sug_n}/{total_n} grains (avg confidence {avg_conf:.2f})"
+                    (
+                        f"AI suggestions loaded: {sug_n}/{total_n} grains "
+                        f"(avg confidence {avg_conf:.2f}, calibrated T={temp_main:.2f}, "
+                        f"crystal subtype hints: {subtype_n})"
+                    )
                 )
             except Exception as exc:
                 cls_status.setText(f"Could not apply AI suggestions: {exc}")
@@ -6411,6 +6555,89 @@ def launch_qt_ui() -> None:
         status_lbl.setText(f"Fine-tune preview applied — corrected count: {payload.get('corrected_count')}")
         sbar.showMessage(status_lbl.text(), 5000)
 
+    def _load_classify_from_current_finetune(*, silent: bool = False) -> bool:
+        """
+        Build classification input from the current Fine-Tune editor state.
+        This does not require a Fine-Tune save; it writes a working mask only.
+        """
+        try:
+            if any(
+                x is None
+                for x in [
+                    embedded_editor.image_path,
+                    embedded_editor.output_dir,
+                    embedded_editor.stem,
+                ]
+            ):
+                if not silent:
+                    QMessageBox.warning(win, "Next Step", "Run Analyze first, then open Fine-Tune.")
+                return False
+
+            computed = embedded_editor._compute_corrections()
+            if computed is None:
+                return False
+            corrected, _, _, _ = computed
+
+            image_path = Path(str(embedded_editor.image_path))
+            stem = str(embedded_editor.stem)
+            out_root = Path(out_edit.text().strip() or ".").expanduser().resolve()
+            class_out_dir = Path(
+                class_session_ctx.get("class_out_dir")
+                or (out_root / "ml_backend" / "classification" / stem)
+            )
+            class_out_dir.mkdir(parents=True, exist_ok=True)
+
+            # Working mask used to bootstrap classification without forcing save.
+            classify_working_mask = class_out_dir / f"{stem}_classify_working_labels.tif"
+            io.imsave(str(classify_working_mask), corrected.astype(np.uint16))
+
+            _load_class_catalog_from_disk()
+            _refresh_class_combo(prefer_id=1)
+            _rebuild_class_label_rows(active_id=1)
+
+            embedded_class_editor.load_session(
+                image_path=image_path,
+                mask_path=classify_working_mask,
+                output_dir=class_out_dir,
+                stem=stem,
+                class_names=_class_names(),
+                class_colors=_class_colors(),
+            )
+            class_session_ctx.clear()
+            class_session_ctx.update(
+                {
+                    "image_path": image_path,
+                    "mask_path": classify_working_mask,
+                    "class_out_dir": class_out_dir,
+                    "stem": stem,
+                }
+            )
+            workflow_state["analysis_done"] = True
+            workflow_state["classification_saved"] = False
+            _refresh_step_dots()
+            cls_status.setText("Classification ready from current fine-tune state (save optional).")
+            return True
+        except Exception as exc:
+            cls_status.setText(f"Could not open classify from current fine-tune state: {exc}")
+            return False
+
+    def _goto_finetune_step() -> None:
+        if not workflow_state["analysis_done"]:
+            QMessageBox.information(win, "Next Step", "Run Analyze first.")
+            return
+        tabs.setCurrentIndex(1)
+        ft_status.setText("Fine-tune step ready.")
+
+    def _goto_classify_step_from_finetune() -> None:
+        if not workflow_state["analysis_done"]:
+            QMessageBox.information(win, "Next Step", "Run Analyze first.")
+            return
+        if _load_classify_from_current_finetune():
+            tabs.setCurrentIndex(2)
+            status_lbl.setText("Moved to Classify. You can continue without saving Fine-Tune.")
+            sbar.showMessage(status_lbl.text(), 5000)
+            _start_class_suggestions()
+
     def _on_class_status(msg: str):
         status_lbl.setText(msg)
         cls_status.setText(msg)
@@ -6456,8 +6683,11 @@ def launch_qt_ui() -> None:
         metrics = payload.get("metrics", {})
         training_source = str(payload.get("training_source", "saved_classifications"))
         best = float(metrics.get("best_val_macro_f1", metrics.get("best_val_acc", 0.0)))
+        calib = metrics.get("calibration", {}) if isinstance(metrics.get("calibration", {}), dict) else {}
+        ece_after = float(calib.get("ece_after", 0.0))
+        temp_main = float(metrics.get("temperature_main", 1.0))
         minio_msg = _minio_sync_status_message()
-        if training_source == "external_labeled_images":
+        if training_source in {"external_labeled_images", "volcash_metadata_csv"}:
             ext_classes = [
                 str(x).strip().lower()
                 for x in payload.get("dataset_summary", {}).get("classes", [])
@@ -6471,14 +6701,22 @@ def launch_qt_ui() -> None:
                 _save_class_catalog_to_disk()
                 _refresh_class_combo(prefer_id=1)
                 _rebuild_class_label_rows(active_id=1)
-        cls_status.setText(f"Training complete — best val macro-F1: {best:.3f}")
+        cls_status.setText(
+            f"Training complete — best val macro-F1: {best:.3f}, calibrated ECE: {ece_after:.3f}, T={temp_main:.2f}"
+        )
         sbar.showMessage("Training complete.", 6000)
         # Immediately refresh suggestions on the currently loaded image.
         _start_class_suggestions()
         QMessageBox.information(
             win,
             "Training complete",
-            f"Model trained successfully.\n\nBest val macro-F1: {best:.3f}\nRun folder:\n{run_dir}\n\n{minio_msg}",
+            (
+                "Model trained successfully.\n\n"
+                f"Best val macro-F1: {best:.3f}\n"
+                f"Calibrated ECE: {ece_after:.3f}\n"
+                f"Temperature: {temp_main:.2f}\n"
+                f"Run folder:\n{run_dir}\n\n{minio_msg}"
+            ),
         )
 
     def _on_train_failed(err_msg: str, tb: str):
@@ -6624,6 +6862,150 @@ def launch_qt_ui() -> None:
                 best = js
         return best if best_score >= 70 else None
 
+    def _infer_output_root_from_finetune_path(path: Path) -> Path | None:
+        p = Path(path).expanduser().resolve()
+        for cand in [p, *p.parents]:
+            if cand.name.lower() in {"04_finetune", "finetune", "fine-tune"}:
+                return cand.parent
+        return None
+
+    def _open_saved_finetune_session() -> None:
+        start_out = Path(out_edit.text().strip() or ".").expanduser().resolve()
+        # Default to the canonical finetune folder under the output root.
+        finetune_root = start_out / "04_finetune"
+        start_dir = finetune_root if finetune_root.exists() else start_out
+
+        selected, _ = QFileDialog.getOpenFileName(
+            win,
+            "Open Saved Fine-Tune Session",
+            str(start_dir),
+            (
+                "Fine-Tune Sessions (*.json *.tif *.tiff *.png *.jpg *.jpeg);;"
+                "Fine-Tune JSON (*_finetuned_counts.json);;"
+                "All (*)"
+            ),
+        )
+
+        session_json: Path | None = None
+        if not selected:
+            picked_dir = QFileDialog.getExistingDirectory(
+                win,
+                "Open Saved Fine-Tune Session Folder",
+                str(start_dir),
+            )
+            if not picked_dir:
+                return
+            chosen_dir = Path(picked_dir).expanduser().resolve()
+            direct = sorted(chosen_dir.glob("*_finetuned_counts.json"))
+            if direct:
+                session_json = direct[0]
+            else:
+                candidates = sorted(chosen_dir.rglob("*_finetuned_counts.json"))
+                if not candidates:
+                    QMessageBox.warning(
+                        win,
+                        "Open Fine-Tune Session",
+                        "No *_finetuned_counts.json files were found in that folder.",
+                    )
+                    return
+                session_json = max(candidates, key=lambda p: p.stat().st_mtime)
+        else:
+            chosen = Path(selected).expanduser().resolve()
+            if chosen.suffix.lower() == ".json":
+                session_json = chosen
+            else:
+                # If the user picked an image/mask/overlay, try to locate the matching counts json nearby.
+                for parent in [chosen.parent, *chosen.parents]:
+                    hits = sorted(parent.glob("*_finetuned_counts.json"))
+                    if hits:
+                        session_json = max(hits, key=lambda p: p.stat().st_mtime)
+                        break
+                if session_json is None:
+                    QMessageBox.warning(
+                        win,
+                        "Open Fine-Tune Session",
+                        "Could not find a *_finetuned_counts.json near that file.\n"
+                        "Tip: open the *_finetuned_counts.json directly (usually under 04_finetune).",
+                    )
+                    return
+
+        try:
+            payload = json.loads(session_json.read_text(encoding="utf-8"))
+            raw_image = str(payload.get("image", "")).strip()
+            raw_input_mask = str(payload.get("input_mask", "")).strip()
+            raw_corrected_mask = str(payload.get("corrected_mask", "")).strip()
+            basis = str(payload.get("basis", "raw")).strip().lower() or "raw"
+            if not raw_image or not (raw_corrected_mask or raw_input_mask):
+                raise ValueError("Saved fine-tune JSON is missing image or mask paths.")
+
+            image_path = Path(raw_image).expanduser()
+            if not image_path.is_absolute():
+                image_path = (session_json.parent / image_path).resolve()
+            else:
+                image_path = image_path.resolve()
+
+            # Prefer reopening from corrected mask so you can continue from the saved state.
+            mask_path = Path(raw_corrected_mask or raw_input_mask).expanduser()
+            if not mask_path.is_absolute():
+                mask_path = (session_json.parent / mask_path).resolve()
+            else:
+                mask_path = mask_path.resolve()
+
+            if not image_path.exists():
+                raise FileNotFoundError(f"Image not found: {image_path}")
+            if not mask_path.exists():
+                raise FileNotFoundError(f"Mask not found: {mask_path}")
+
+            output_root = _infer_output_root_from_finetune_path(session_json) or start_out
+            out_edit.setText(str(output_root))
+
+            stem = session_json.stem.replace("_finetuned_counts", "")
+            finetune_out_dir = session_json.parent
+            embedded_editor.load_session(
+                image_path=image_path,
+                mask_path=mask_path,
+                output_dir=finetune_out_dir,
+                stem=stem,
+                basis=basis,
+            )
+
+            # Update previews + state so user can resume from Fine-Tune and proceed to Classify.
+            cc = payload.get("corrected_count")
+            if cc is not None:
+                fine_lbl.setText(str(cc))
+            corrected_overlay = payload.get("corrected_overlay")
+            corrected_numbered = payload.get("corrected_numbered_overlay")
+            if corrected_overlay:
+                seg_lbl.set_image_path(str(corrected_overlay))
+            if corrected_numbered:
+                count_lbl.set_image_path(str(corrected_numbered))
+
+            ml_root = Path(out_edit.text().strip() or ".").expanduser().resolve() / "ml_backend"
+            class_out_dir = ml_root / "classification" / stem
+            class_out_dir.mkdir(parents=True, exist_ok=True)
+            class_session_ctx.clear()
+            class_session_ctx.update(
+                {
+                    "image_path": image_path,
+                    "mask_path": mask_path,
+                    "class_out_dir": class_out_dir,
+                    "stem": stem,
+                }
+            )
+
+            workflow_state["analysis_done"] = True
+            workflow_state["finetune_saved"] = True
+            workflow_state["classification_saved"] = False
+            _refresh_step_dots()
+            tabs.setCurrentIndex(1)
+            image_edit.setText(str(image_path))
+            status_lbl.setText(f"Loaded saved fine-tune session: {stem}")
+            ft_status.setText("Saved fine-tune loaded. Continue editing or re-save to proceed to Classify.")
+            cls_status.setText("Fine-tune loaded. Save again to refresh classification inputs if needed.")
+            sbar.showMessage(status_lbl.text(), 6000)
+        except Exception as exc:
+            QMessageBox.critical(win, "Open Fine-Tune Session", f"Could not open saved fine-tune session:\n{exc}")
+
     def _open_saved_classify_session() -> None:
         start_out = Path(out_edit.text().strip() or ".").expanduser().resolve()
         class_root = start_out / "ml_backend" / "classification"
@@ -6638,38 +7020,61 @@ def launch_qt_ui() -> None:
             ),
         )
         if not selected:
-            return
-        chosen = Path(selected).expanduser().resolve()
-        if chosen.suffix.lower() == ".json":
-            session_json = chosen
-        else:
-            search_roots: list[Path] = []
-            for rt in [
-                class_root,
-                REPO_ROOT / "rock_outputs" / "ml_backend" / "classification",
-            ]:
-                resolved = Path(rt).expanduser().resolve()
-                if resolved not in search_roots:
-                    search_roots.append(resolved)
-            for parent in [chosen.parent, *chosen.parents]:
-                if parent.name.lower() == "rock_outputs":
-                    cand = (parent / "ml_backend" / "classification").resolve()
-                    if cand not in search_roots:
-                        search_roots.append(cand)
-
-            session_json = None
-            for root in search_roots:
-                session_json = _match_saved_json_for_image(chosen, root)
-                if session_json is not None:
-                    break
-            if session_json is None:
-                QMessageBox.warning(
-                    win,
-                    "Open Saved Session",
-                    "No matching *_classifications.json was found for that image.\n"
-                    "Tip: you can open the JSON directly from ml_backend/classification.",
-                )
+            # Many runs store sessions under per-sample subfolders. If the user
+            # opens the classification root, it can look empty in a file-only picker.
+            picked_dir = QFileDialog.getExistingDirectory(
+                win,
+                "Open Saved Classification Session Folder",
+                str(start_dir),
+            )
+            if not picked_dir:
                 return
+            chosen_dir = Path(picked_dir).expanduser().resolve()
+            direct = sorted(chosen_dir.glob("*_classifications.json"))
+            if direct:
+                session_json = direct[0]
+            else:
+                candidates = sorted(chosen_dir.rglob("*_classifications.json"))
+                if not candidates:
+                    QMessageBox.warning(
+                        win,
+                        "Open Saved Session",
+                        "No *_classifications.json files were found in that folder.",
+                    )
+                    return
+                session_json = max(candidates, key=lambda p: p.stat().st_mtime)
+        else:
+            chosen = Path(selected).expanduser().resolve()
+            if chosen.suffix.lower() == ".json":
+                session_json = chosen
+            else:
+                search_roots: list[Path] = []
+                for rt in [
+                    class_root,
+                    REPO_ROOT / "rock_outputs" / "ml_backend" / "classification",
+                ]:
+                    resolved = Path(rt).expanduser().resolve()
+                    if resolved not in search_roots:
+                        search_roots.append(resolved)
+                for parent in [chosen.parent, *chosen.parents]:
+                    if parent.name.lower() == "rock_outputs":
+                        cand = (parent / "ml_backend" / "classification").resolve()
+                        if cand not in search_roots:
+                            search_roots.append(cand)
+
+                session_json = None
+                for root in search_roots:
+                    session_json = _match_saved_json_for_image(chosen, root)
+                    if session_json is not None:
+                        break
+                if session_json is None:
+                    QMessageBox.warning(
+                        win,
+                        "Open Saved Session",
+                        "No matching *_classifications.json was found for that image.\n"
+                        "Tip: you can open the JSON directly from ml_backend/classification.",
+                    )
+                    return
         try:
             payload = json.loads(session_json.read_text(encoding="utf-8"))
             raw_image = str(payload.get("image", "")).strip()
@@ -6841,6 +7246,7 @@ def launch_qt_ui() -> None:
         *,
         show_progress_popup: bool = False,
         progress_title: str = "Training Progress",
+        require_metadata_csv: bool = False,
     ) -> None:
         if train_worker_ref["w"] is not None and train_worker_ref["w"].isRunning():
             return
@@ -6864,6 +7270,7 @@ def launch_qt_ui() -> None:
             epochs=epochs,
             use_gpu=bool(gpu_chk.isChecked()),
         )
+        tw._kw["require_metadata_csv"] = bool(require_metadata_csv)
         tw.progress.connect(_on_train_progress)
         tw.finished_ok.connect(_on_train_done)
         tw.failed.connect(_on_train_failed)
@@ -6871,9 +7278,9 @@ def launch_qt_ui() -> None:
         tw.start()
 
     def _train_from_external_dataset_folder() -> None:
-        start_ds = Path(r"C:\Users\itsvi\Downloads\particles\particles")
+        start_ds = Path(out_edit.text().strip() or ".").expanduser().resolve()
         if not start_ds.exists():
-            start_ds = Path(out_edit.text().strip() or ".").expanduser().resolve()
+            start_ds = Path.home()
         ds_selected = QFileDialog.getExistingDirectory(
             win,
             "Select External Dataset Folder (all images will be used)",
@@ -6918,10 +7325,11 @@ def launch_qt_ui() -> None:
             source_kind = "download"
             source_value = str(url).strip() or _DEFAULT_VOLCASH_FIGSHARE_URL
         elif clicked == b_local:
+            start_ds = Path(out_root) if out_root.exists() else Path.home()
             local_dir = QFileDialog.getExistingDirectory(
                 win,
                 "Select Shared Dataset Folder",
-                str(Path(r"C:\Users\itsvi\Downloads\particles\particles")),
+                str(start_ds),
             )
             if not local_dir:
                 return
@@ -6981,6 +7389,7 @@ def launch_qt_ui() -> None:
             out_root=out_root,
             show_progress_popup=True,
             progress_title="Train From Shared Dataset",
+            require_metadata_csv=True,
         )
 
     def _open_shared_dataset_folder() -> None:
@@ -6996,14 +7405,97 @@ def launch_qt_ui() -> None:
         subprocess.Popen(f'explorer "{shared_path}"')
 
     run_btn.clicked.connect(_run)
+    an_next_btn.clicked.connect(_goto_finetune_step)
+    ft_next_btn.clicked.connect(_goto_classify_step_from_finetune)
     embedded_editor.status.connect(_on_editor_status)
     embedded_editor.applied.connect(_on_editor_applied)
     embedded_editor.saved.connect(_on_editor_saved)
     embedded_class_editor.status.connect(_on_class_status)
     embedded_class_editor.saved.connect(_on_class_saved)
+
+    def _on_grain_picked(label_id: int) -> None:
+        last_picked_grain_ref["label_id"] = int(label_id)
+
+    embedded_class_editor.grain_picked.connect(_on_grain_picked)
+
+    def _start_explain() -> None:
+        if not class_session_ctx:
+            cls_status.setText("No classification session. Run analysis and load Classify first.")
+            return
+        label_id = last_picked_grain_ref.get("label_id", 0)
+        if label_id <= 0:
+            cls_status.setText("Pick a grain first: use the Pick tool [P] and click on a grain.")
+            return
+        payload = class_session_ctx.get("ai_payload")
+        ckpt = Path(str(payload.get("model_checkpoint", ""))) if payload else Path()
+        if not ckpt or not ckpt.exists():
+            out_root = Path(out_edit.text().strip() or ".").expanduser().resolve()
+            latest_path = out_root / "ml_backend" / "training" / "latest_run.json"
+            if latest_path.exists():
+                try:
+                    latest = json.loads(latest_path.read_text(encoding="utf-8"))
+                    ckpt = Path(str(latest.get("metrics", {}).get("checkpoint", "")))
+                except Exception:
+                    pass
+        if not ckpt or not ckpt.exists():
+            cls_status.setText("Model checkpoint not found. Re-train the model.")
+            return
+        if explain_worker_ref.get("w") is not None and explain_worker_ref["w"].isRunning():
+            return
+        out_dir = Path(class_session_ctx["class_out_dir"]) / "explain"
+        ew = ExplainWorker(
+            image_path=Path(class_session_ctx["image_path"]),
+            mask_path=Path(class_session_ctx["mask_path"]),
+            label_id=label_id,
+            checkpoint_path=ckpt,
+            output_dir=out_dir,
+            class_names=_class_names(),
+            use_gpu=bool(gpu_chk.isChecked()),
+        )
+
+        def _on_explain_progress(pct: int, msg: str) -> None:
+            cls_status.setText(msg)
+            sbar.showMessage(msg, 2000)
+
+        def _on_explain_done(result: dict) -> None:
+            if not result:
+                cls_status.setText("Explain failed.")
+                return
+            pred = str(result.get("predicted_class", "?"))
+            overlay_path = result.get("gradcam_overlay_path", "")
+            saliency_path = result.get("saliency_map_path", "")
+            cls_status.setText(f"Grain #{label_id} → {pred}. Grad-CAM saved.")
+            dlg = QDialog(win)
+            dlg.setWindowTitle(f"Why {pred}? — Grain #{label_id}")
+            dlg.setMinimumSize(400, 360)
+            lay = QVBoxLayout(dlg)
+            lay.addWidget(QLabel(f"Grain #{label_id} predicted as: {pred}"))
+            if overlay_path and Path(overlay_path).exists():
+                pm = QPixmap(str(overlay_path))
+                if not pm.isNull():
+                    lbl = QLabel()
+                    lbl.setPixmap(pm.scaled(360, 360, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+                    lay.addWidget(lbl)
+            lay.addWidget(QLabel("Red = high attention (what the model focused on)"))
+            ok_btn = QPushButton("OK")
+            ok_btn.clicked.connect(dlg.accept)
+            lay.addWidget(ok_btn)
+            dlg.exec()
+
+        def _on_explain_failed(err_msg: str, _tb: str) -> None:
+            cls_status.setText(f"Explain failed: {err_msg}")
+
+        ew.progress.connect(_on_explain_progress)
+        ew.finished_ok.connect(_on_explain_done)
+        ew.failed.connect(_on_explain_failed)
+        explain_worker_ref["w"] = ew
+        ew.start()
+
+    cls_explain_btn.clicked.connect(_start_explain)
     cls_train_btn.clicked.connect(_train_model_from_saved_labels)
     cls_open_ml_btn.clicked.connect(_open_ml_folder)
     act_open_saved_session.triggered.connect(_open_saved_classify_session)
+    act_open_saved_finetune.triggered.connect(_open_saved_finetune_session)
     act_train_saved_data.triggered.connect(_train_from_selected_saved_data)
     act_train_external_data.triggered.connect(_train_from_external_dataset_folder)
     act_setup_shared_dataset.triggered.connect(_setup_shared_dataset_for_team)
@@ -7378,6 +7870,12 @@ def launch_qt_ui() -> None:
         cls_brush_val.setText(str(v))
         embedded_class_editor.set_brush(v)
     cls_brush_slider.valueChanged.connect(_on_class_brush)
+
+    def _on_class_opacity(v: int) -> None:
+        fv = v / 100.0
+        cls_opacity_val.setText(f"{fv:.2f}")
+        embedded_class_editor.set_opacity(fv)
+    cls_opacity_slider.valueChanged.connect(_on_class_opacity)
 
     cls_clear_btn.clicked.connect(embedded_class_editor.clear_all)
     cls_save_btn.clicked.connect(embedded_class_editor.save)

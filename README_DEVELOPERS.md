@@ -122,6 +122,25 @@ Dataset build writes to `rock_outputs/ml_backend/training/datasets/dataset_<time
 - `dataset_manifest.json`
 - `images/<class_name>/*.png`
 
+### VolcAsh & geology-specific improvements
+
+The pipeline now addresses domain-specific issues for volcanic ash particle classification:
+
+1. **Sample-level split (no train/test leakage)**  
+   VolcAsh filenames encode sample codes (e.g. `CIN-11-DB15_1_01_4_215_mf_5x_phi1phi2_LLtrmcn.png` → sample `CIN-11-DB15_1_01`). Train/val splits are by `sample_code`, not by individual particle, so particles from the same slide never appear in both train and test.
+
+2. **Mixed-sample filtering (label noise reduction)**  
+   When metadata has ambiguous labels (e.g. 60% juvenile, 40% lithic), the pipeline can exclude these rows via `exclude_mixed_samples=True` and `min_confidence_for_hard_label=0.75` in `build_ml_dataset_from_volcash_metadata`.
+
+3. **Per-phi-bin training (scale consistency)**  
+   Call `train_classifier_from_dataset(..., train_per_phi_bin=True)` to train separate models per phi bin (e.g. `phi0phi1`, `phi1phi2`). Models are saved under `run_dir/phi_bin_<name>/best_model.pt`.
+
+4. **Hybrid CNN + morphology**  
+   The model fuses ResNet image features with 33 morphological features from the CSV (shape, texture, color). This anchors learning in real geology rather than pure visual similarity.
+
+5. **Interpretability (Grad-CAM, saliency)**  
+   Use `component_analysis.ml.interpretability.save_interpretability_figure()` to generate Grad-CAM overlays and saliency maps. Verify the model focuses on vesicles/texture, not background.
+
 ### Segmentation eval report CLI (ImageGrains bridge)
 
 You can now generate a scriptable segmentation evaluation report from ImageGrains:
