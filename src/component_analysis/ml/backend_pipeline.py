@@ -116,10 +116,26 @@ def _extract_crop_features(crop_rgb: np.ndarray, local_mask: np.ndarray | None =
         convexity = float(cnt_area / max(1e-6, hull_area))
         circularity = float((4.0 * np.pi * cnt_area) / max(1e-6, perimeter * perimeter))
         peri_norm = float(perimeter / max(1.0, np.sqrt(max(cnt_area, 1.0))))
+        # Crystal cue: angular shapes approximate to few polygon vertices.
+        epsilon = 0.02 * perimeter
+        approx = cv2.approxPolyDP(cnt, epsilon, True)
+        corner_count = float(len(approx))
+        # Rectangularity via min-area rectangle fit.
+        if cnt_area > 0:
+            _, (rw, rh), _ = cv2.minAreaRect(cnt)
+            rect_area = float(rw * rh)
+            rectangularity = float(cnt_area / max(1e-6, rect_area))
+            elongation = float(max(rw, rh) / max(1e-6, min(rw, rh)))
+        else:
+            rectangularity = 0.0
+            elongation = 1.0
     else:
         convexity = 0.0
         circularity = 0.0
         peri_norm = 0.0
+        corner_count = 0.0
+        rectangularity = 0.0
+        elongation = 1.0
 
     pix = img[mask]
     rgb_mean = np.mean(pix, axis=0).astype(np.float32)
@@ -133,7 +149,27 @@ def _extract_crop_features(crop_rgb: np.ndarray, local_mask: np.ndarray | None =
     gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
     gray_fg = gray[mask].astype(np.float32)
     gray_std = float(np.std(gray_fg))
+    gray_mean = float(np.mean(gray_fg)) if gray_fg.size else 0.0
     lap_var = float(np.var(cv2.Laplacian(gray, cv2.CV_32F)[mask]))
+
+    # Crystal cues derived from appearance:
+    # - Reflectivity: bright highlights (plagioclase/transparent crystals).
+    # - Darkness: very dark pixel fraction (pyroxene/amphibole/olivine).
+    # - Low saturation: crystals typically look monochromatic vs colorful lithics.
+    # - Color uniformity: crystals are uniform; lithics/weathered are mottled.
+    # - Edge sharpness: crystal boundaries are sharp vs rounded vesicular particles.
+    reflectivity = float(np.mean(gray_fg > 200.0)) if gray_fg.size else 0.0
+    darkness = float(np.mean(gray_fg < 55.0)) if gray_fg.size else 0.0
+    bimodality = float(reflectivity + darkness)  # crystals lean bimodal (clear or dark)
+    color_uniformity = float(1.0 - (gray_std / max(1.0, gray_mean + gray_std)))
+    sat_vals = hsv_pix[:, 1].astype(np.float32) if hsv_pix.size else np.zeros(1, dtype=np.float32)
+    low_sat_frac = float(np.mean(sat_vals < 40.0)) if sat_vals.size else 0.0
+    # Edge sharpness via gradient on mask boundary.
+    sobel_x = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
+    sobel_y = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
+    grad_mag = np.sqrt(sobel_x * sobel_x + sobel_y * sobel_y)
+    boundary = cv2.Canny(mask_u8, 40, 120) > 0
+    edge_sharpness = float(np.mean(grad_mag[boundary])) if np.any(boundary) else 0.0
 
     feat = [
         area_frac,
@@ -156,6 +192,16 @@ def _extract_crop_features(crop_rgb: np.ndarray, local_mask: np.ndarray | None =
         float(hsv_std[2]),
         gray_std,
         lap_var,
+        # Crystal-specific cues
+        corner_count,
+        rectangularity,
+        elongation,
+        reflectivity,
+        darkness,
+        bimodality,
+        color_uniformity,
+        low_sat_frac,
+        edge_sharpness,
     ]
     return feat
 
@@ -761,14 +807,27 @@ def build_ml_dataset_from_volcash_metadata(
 
         sub = _norm_text(row_obj.get("sub_type", ""))
         if sub in subtype_to_main:
-            return subtype_to_main[sub], "inferred_subtype", None
+            mapped = subtype_to_main[sub]
+            # Mineral sub_types (plagioclase/pyroxene/amphibole/olivine/s-group) are
+            # ground-truth crystal labels from the VolcAsh schema, not guesses.
+            if mapped == "free crystal":
+                return mapped, "explicit_subtype", None
+            return mapped, "inferred_subtype", None
 
-        # Appearance fallback: crystals tend to be angular + (black or transparent/clear).
+        # Appearance fallback: crystals tend to be angular and/or distinctly dark or clear.
+        # Relaxed from previous rule (AND of edge+color) to OR with strong cues so we
+        # don't discard obvious crystal candidates (e.g. a transparent grain with a
+        # slightly irregular outline).
         color_txt = _norm_text(row_obj.get("color", ""))
         edge_txt = _norm_text(row_obj.get("edge", ""))
-        if ("angular" in edge_txt or "square" in edge_txt or "rect" in edge_txt) and (
-            any(t in color_txt for t in ["black", "dark", "transparent", "clear", "white"])
-        ):
+        luster_txt = _norm_text(row_obj.get("luster", ""))
+        cryst_txt = _norm_text(row_obj.get("crystallinity", ""))
+        angular_edge = any(t in edge_txt for t in ["angular", "square", "rect", "sharp"])
+        crystal_color = any(t in color_txt for t in ["black", "dark", "transparent", "clear", "white", "colorless"])
+        vitreous = any(t in luster_txt for t in ["vitreous", "glassy", "metallic"])
+        highly_crystalline = any(t in cryst_txt for t in ["hypocrystalline", "holocrystalline", "crystalline"])
+        cues = int(angular_edge) + int(crystal_color) + int(vitreous) + int(highly_crystalline)
+        if cues >= 2:
             return "free crystal", "inferred_appearance", None
 
         return None, "skipped", None
@@ -877,8 +936,17 @@ def build_ml_dataset_from_volcash_metadata(
 
         counts_by_class[cls] = counts_by_class.get(cls, 0) + 1
         crystal_target = _infer_crystal_target(row, cls_name=cls)
-        sample_weight = 1.0 if label_source == "explicit" else 0.55
-        if label_source == "explicit":
+        base_weight = {
+            "explicit": 1.0,
+            "explicit_subtype": 1.0,  # mineral name = ground-truth crystal label
+            "inferred_subtype": 0.75,
+            "inferred_appearance": 0.5,
+        }.get(label_source, 0.55)
+        # Nudge free crystal class upward: it is a minority class that the model
+        # systematically under-predicts unless over-sampled at training time.
+        class_multiplier = 1.15 if cls == "free crystal" else 1.0
+        sample_weight = float(base_weight * class_multiplier)
+        if label_source in ("explicit", "explicit_subtype"):
             explicit_rows += 1
         else:
             inferred_rows += 1
@@ -1664,6 +1732,8 @@ def predict_classes_from_checkpoint(
 
     hybrid_enabled = bool(ckpt.get("hybrid_model", False))
     morph_dim = int(ckpt.get("morph_feature_dim", 0))
+    # Legacy checkpoints may not record the crop dim; default to 20 (pre-crystal).
+    crop_feat_dim_ckpt = int(ckpt.get("crop_feature_dim", 20))
     temperature_main = float(ckpt.get("temperature_main", 1.0))
     crystal_subtype_names = [str(x) for x in ckpt.get("crystal_subtype_classes", ["free_crystal_dark", "free_crystal_clear"])]
     feat_mean = np.asarray(ckpt.get("feature_mean", []), dtype=np.float32)
@@ -1738,6 +1808,19 @@ def predict_classes_from_checkpoint(
         if confidence_threshold is not None
         else float(ckpt.get("confidence_threshold", 0.65))
     )
+    # Per-class thresholds: minority/hard classes need a lower bar to actually
+    # surface a prediction. Free crystal is systematically under-predicted
+    # because it is a smaller class and has intra-class variability
+    # (dark pyroxene vs. clear plagioclase), so we accept slightly lower
+    # confidences before sending to review.
+    per_class_threshold_overrides = {
+        "free crystal": max(0.45, threshold - 0.15),
+        "altered material": max(0.50, threshold - 0.10),
+    }
+    per_class_threshold: dict[int, float] = {}
+    for i, name in enumerate(model_classes):
+        key = str(name).strip().lower()
+        per_class_threshold[i] = float(per_class_threshold_overrides.get(key, threshold))
     catalog_map = {str(n).strip().lower(): i for i, n in enumerate(class_catalog_names)}
     normalize_mean = np.array(ckpt.get("normalize_mean", DEFAULT_MEAN), dtype=np.float32).reshape((1, 1, 3))
     normalize_std = np.array(ckpt.get("normalize_std", DEFAULT_STD), dtype=np.float32).reshape((1, 1, 3))
@@ -1788,11 +1871,34 @@ def predict_classes_from_checkpoint(
             prob = torch.softmax(out_main / t, dim=1)
             prob_crystal = torch.softmax(out_crystal, dim=1)
             conf, idx = torch.max(prob, dim=1)
-        for li, pidx, cf in zip(batch_labels, idx.cpu().numpy(), conf.cpu().numpy()):
+        prob_np = prob.cpu().numpy()
+        try:
+            free_idx = next(
+                i for i, n in enumerate(model_classes) if str(n).strip().lower() == "free crystal"
+            )
+        except StopIteration:
+            free_idx = -1
+        free_threshold = float(per_class_threshold.get(free_idx, threshold)) if free_idx >= 0 else threshold
+        for bi, (li, pidx, cf) in enumerate(zip(batch_labels, idx.cpu().numpy(), conf.cpu().numpy())):
             cf_val = float(cf)
-            cls_name = model_classes[int(pidx)]
+            pidx_i = int(pidx)
+            cls_name = model_classes[pidx_i]
             cid = int(catalog_map.get(cls_name, 0))
-            if cf_val < threshold:
+            cls_threshold = float(per_class_threshold.get(pidx_i, threshold))
+            # Free-crystal rescue: if top prediction fails its own threshold,
+            # or if free crystal is nearly as confident as the winner, prefer it
+            # (this class is systematically under-predicted).
+            if free_idx >= 0 and pidx_i != free_idx:
+                free_prob = float(prob_np[bi, free_idx])
+                top_failed = cf_val < cls_threshold
+                very_close = free_prob >= 0.90 * cf_val
+                if free_prob >= free_threshold and (top_failed or very_close):
+                    pidx_i = free_idx
+                    cf_val = free_prob
+                    cls_name = model_classes[pidx_i]
+                    cid = int(catalog_map.get(cls_name, 0))
+                    cls_threshold = free_threshold
+            if cf_val < cls_threshold:
                 cid = 0
                 needs_review_labels.append(int(li))
             grain_classes[int(li)] = np.uint8(cid)
@@ -1822,7 +1928,11 @@ def predict_classes_from_checkpoint(
         if morph_dim > 0:
             crop_feat = np.asarray(_extract_crop_features(crop_rgb=crop, local_mask=local_mask), dtype=np.float32)
             raw_feat = np.array(feat_mean, dtype=np.float32, copy=True) if feat_mean.size == morph_dim else np.zeros((morph_dim,), dtype=np.float32)
-            n = min(int(crop_feat.size), int(morph_dim))
+            # Only overwrite the slots the checkpoint expects to be populated by
+            # _extract_crop_features. If the installed code produces MORE features
+            # than the checkpoint was trained with, truncate; if it produces fewer,
+            # leave the remaining slots at their training-time means.
+            n = min(int(crop_feat.size), int(crop_feat_dim_ckpt), int(morph_dim))
             if n > 0:
                 raw_feat[:n] = crop_feat[:n]
             f_np = (raw_feat - feat_mean) / feat_std
