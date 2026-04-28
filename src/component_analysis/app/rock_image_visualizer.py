@@ -404,8 +404,14 @@ def _maybe_start_local_minio() -> None:
         _discover_minio_console_url(wait_seconds=0.2)
         return
 
-    minio_exe = Path(os.getenv("MINIO_EXE_PATH", r"C:\Windows\System32\minio.exe"))
-    data_dir = Path(os.getenv("MINIO_DATA_DIR", r"C:\minio-data"))
+    minio_exe = Path(os.getenv("MINIO_EXE_PATH", ""))
+    if not minio_exe:
+        if os.name == "nt":
+            minio_exe = Path(r"C:\Windows\System32\minio.exe")
+        else:
+            minio_exe = Path(shutil.which("minio") or "/usr/local/bin/minio")
+    data_dir = Path(os.getenv("MINIO_DATA_DIR", str(Path.home() / "minio-data")))
+
     if not minio_exe.exists():
         print(f"[minio] MinIO executable not found at {minio_exe}; cannot autostart.")
         return
@@ -417,26 +423,41 @@ def _maybe_start_local_minio() -> None:
     except Exception:
         pass
 
-    ps_command = (
-        "$ErrorActionPreference = 'SilentlyContinue'; "
-        f"$env:MINIO_ROOT_USER = '{_ps_single_quote(access_key)}'; "
-        f"$env:MINIO_ROOT_PASSWORD = '{_ps_single_quote(secret_key)}'; "
-        "Write-Host 'Starting MinIO server...' -ForegroundColor Green; "
-        "Write-Host 'Look for the WebUI: line in the output below to find the console URL' -ForegroundColor Yellow; "
-        "Write-Host ''; "
-        f"& '{_ps_single_quote(str(minio_exe))}' server '{_ps_single_quote(str(data_dir))}' "
-        f"2>&1 | Tee-Object -FilePath '{_ps_single_quote(str(log_path))}' -Append"
-    )
-    cmd = ["powershell", "-NoExit", "-Command", ps_command]
-    flags = 0
     if os.name == "nt":
+        ps_command = (
+            "$ErrorActionPreference = 'SilentlyContinue'; "
+            f"$env:MINIO_ROOT_USER = '{_ps_single_quote(access_key)}'; "
+            f"$env:MINIO_ROOT_PASSWORD = '{_ps_single_quote(secret_key)}'; "
+            "Write-Host 'Starting MinIO server...' -ForegroundColor Green; "
+            "Write-Host 'Look for the WebUI: line in the output below to find the console URL' -ForegroundColor Yellow; "
+            "Write-Host ''; "
+            f"& '{_ps_single_quote(str(minio_exe))}' server '{_ps_single_quote(str(data_dir))}' "
+            f"2>&1 | Tee-Object -FilePath '{_ps_single_quote(str(log_path))}' -Append"
+        )
+        cmd = ["powershell", "-NoExit", "-Command", ps_command]
+        flags = 0
         flags |= getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
         flags |= getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-    try:
-        subprocess.Popen(cmd, creationflags=flags)
-    except Exception as exc:
-        print(f"[minio] Failed to launch MinIO server: {exc}")
-        return
+        try:
+            subprocess.Popen(cmd, creationflags=flags)
+        except Exception as exc:
+            print(f"[minio] Failed to launch MinIO server: {exc}")
+            return
+    else:
+        env = os.environ.copy()
+        env["MINIO_ROOT_USER"] = access_key
+        env["MINIO_ROOT_PASSWORD"] = secret_key
+        try:
+            with log_path.open("a", encoding="utf-8") as log_file:
+                subprocess.Popen(
+                    [str(minio_exe), "server", str(data_dir)],
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    env=env,
+                )
+        except Exception as exc:
+            print(f"[minio] Failed to launch MinIO server: {exc}")
+            return
 
     for _ in range(30):
         if _can_connect(host, port):

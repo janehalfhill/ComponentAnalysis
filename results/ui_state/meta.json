@@ -1,0 +1,40 @@
+{
+  "images": [
+    "/home/janehalfhill/Documents/GitHub/ComponentAnalysis/GreenTuffsTrial/SF1_U1_L7_3_500mic_100mag.jpg"
+  ],
+  "settings": {
+    "padding": 100,
+    "scale": 2.5,
+    "useParallel": true,
+    "maxWorkers": 8,
+    "batchSize": 32,
+    "seed": 41,
+    "numClusters": 5,
+    "maxGrains": 700,
+    "trainEpochs": 5,
+    "trainBatchSize": 32,
+    "targetCategories": 2,
+    "backgroundClass": "background",
+    "ignoreBackground": false,
+    "classes": [
+      "tephra",
+      "other"
+    ],
+    "validation": {
+      "maxFiles": 200,
+      "maxFileSizeMb": 50,
+      "minDim": 200,
+      "minFocus": 30,
+      "maxTotalPixelsMp": 2000
+    },
+    "clusterAssignments": {}
+  },
+  "grains": 59,
+  "embeddings": {
+    "batch_size": 32,
+    "max_grains": 1000,
+    "seed": 41,
+    "grains": 59,
+    "embeddings": 59
+  }
+}
