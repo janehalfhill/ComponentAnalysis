@@ -18,5 +18,5 @@ rock_outputs/
 # Local working copy of upstream imagegrains package/models
 imagegrains/
 
-electron/node_modules/electron/*
+electron/*
 
