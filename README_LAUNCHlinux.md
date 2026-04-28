@@ -119,17 +119,39 @@ python rock_image_visualizer.py --ui
 
 ## 10) What should happen on launch
 
-When `config/minio.local.json` is valid, the app now:
+On first launch (fresh machine, no model yet), the app:
+
+- automatically downloads the published default classifier from
+  `https://github.com/janehalfhill-gif/ComponentAnalysis/releases/download/<tag>/best_model.pt`
+  into `rock_outputs/ml_backend/training/default/best_model.pt`
+- verifies its SHA256 against `config/model_release.json` to make sure
+  the file is intact
+- creates a `latest_run.json` pointing at the downloaded checkpoint, so
+  the **Model (optional)** field in the UI shows **(auto-detected)** with
+  no manual configuration needed
+
+When `config/minio.local.json` is also valid (team setup), the app additionally:
 
 - starts local MinIO automatically if needed
 - opens the MinIO browser UI automatically
-- connects uploads to the configured bucket
+- prefers a model published to MinIO over the default GitHub release
+  (your team's freshly trained model wins)
 - uploads ML backend shared artifacts during training/classification flows
 
 Training artifacts are uploaded under:
 
 - `images/__ml_backend/latest_run.json`
 - `images/__ml_backend/best_model.pt`
+
+To **disable** the auto-download (e.g. on an air-gapped machine where you
+will copy the model manually):
+
+```bash
+export ROCK_MODEL_AUTOFETCH=0
+```
+
+To **force a re-download** of the published default, delete the file at
+`rock_outputs/ml_backend/training/default/best_model.pt` and relaunch.
 
 ## 10b) Shared team dataset (VolcAshDB / particles)
 

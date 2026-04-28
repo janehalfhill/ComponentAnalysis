@@ -75,6 +75,7 @@ from component_analysis.ml.backend_pipeline import (
     train_classifier_from_dataset as _ml_train_dataset,
 )
 from component_analysis.ml.interpretability import explain_grain_from_mask
+from component_analysis.ml.model_fetch import ensure_default_model as _ml_ensure_default_model
 
 try:
     from component_analysis.storage.minio_storage import (
@@ -630,30 +631,47 @@ def _prefetch_ml_backend_assets(output_root: Path | None = None, force: bool = F
         overwrite=force,
     )
 
-    if not latest_path.exists():
-        return
-    try:
-        latest = json.loads(latest_path.read_text(encoding="utf-8"))
-    except Exception:
-        return
-
-    checkpoint_path = Path(str(latest.get("metrics", {}).get("checkpoint", ""))).expanduser()
-    if not str(checkpoint_path):
-        checkpoint_path = training_root / "best_model.pt"
-    if not checkpoint_path.is_absolute():
-        checkpoint_path = (training_root / checkpoint_path).resolve()
-
-    got_checkpoint = _download_ml_backend_shared_file(
-        destination_path=checkpoint_path,
-        object_name="best_model.pt",
-        overwrite=force,
-    )
-    if got_checkpoint:
-        latest.setdefault("metrics", {})["checkpoint"] = str(checkpoint_path)
+    minio_checkpoint_ok = False
+    if latest_path.exists():
         try:
-            latest_path.write_text(json.dumps(latest, indent=2), encoding="utf-8")
+            latest = json.loads(latest_path.read_text(encoding="utf-8"))
         except Exception:
-            pass
+            latest = None
+        if latest is not None:
+            checkpoint_path = Path(str(latest.get("metrics", {}).get("checkpoint", ""))).expanduser()
+            if not str(checkpoint_path):
+                checkpoint_path = training_root / "best_model.pt"
+            if not checkpoint_path.is_absolute():
+                checkpoint_path = (training_root / checkpoint_path).resolve()
+
+            got_checkpoint = _download_ml_backend_shared_file(
+                destination_path=checkpoint_path,
+                object_name="best_model.pt",
+                overwrite=force,
+            )
+            if got_checkpoint:
+                latest.setdefault("metrics", {})["checkpoint"] = str(checkpoint_path)
+                try:
+                    latest_path.write_text(json.dumps(latest, indent=2), encoding="utf-8")
+                except Exception:
+                    pass
+                minio_checkpoint_ok = checkpoint_path.exists()
+            elif checkpoint_path.exists():
+                minio_checkpoint_ok = True
+
+    # Fallback: if MinIO didn't supply a usable checkpoint (no MinIO running,
+    # no latest_run.json, or download failed), try the public GitHub release
+    # so a fresh clone can still classify out of the box. This is a no-op when
+    # a model is already present locally.
+    if not minio_checkpoint_ok:
+        try:
+            _ml_ensure_default_model(
+                output_root=root,
+                progress_cb=lambda pct, msg: print(f"[model-fetch] {pct:>3d}% {msg}"),
+                force=force,
+            )
+        except Exception as exc:
+            print(f"[model-fetch] Default model auto-fetch skipped: {exc}")
 
 
 def _backfill_minio_from_metadata() -> None:

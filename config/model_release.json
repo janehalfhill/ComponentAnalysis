@@ -1,0 +1,10 @@
+{
+  "version": "model-v1",
+  "description": "Default ResNet18 + morphology hybrid trained on the VolcAshDB particle dataset (4-class: altered material / free crystal / juvenile / lithic). 6,270 training particles. Auto-downloaded on first launch.",
+  "model_url": "https://github.com/janehalfhill-gif/ComponentAnalysis/releases/download/model-v1/best_model.pt",
+  "model_sha256": "68377d379a9d51109166af9cab72e19b419737df59a542fbe9940706a95112bc",
+  "model_size_bytes": 45467987,
+  "catalog_url": "https://github.com/janehalfhill-gif/ComponentAnalysis/releases/download/model-v1/class_catalog.json",
+  "catalog_sha256": "0135d122335d891139acef2c81fd716f6b0409ae4412540701f543e5ab0cbea2",
+  "catalog_size_bytes": 575
+}

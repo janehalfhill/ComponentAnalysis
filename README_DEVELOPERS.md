@@ -242,3 +242,44 @@ with psycopg.connect("postgresql://user:pass@localhost:5432/rocks") as conn:
                 row,
             )
 ```
+
+## Publishing the default classifier model
+
+The repo intentionally does **not** check the `~45 MB` model checkpoint into
+git (see `.gitignore`'s `rock_outputs/`). Instead we ship it as a GitHub
+Release asset and download it on first launch via
+`src/component_analysis/ml/model_fetch.py`.
+
+Workflow when you have a new trained model you want to publish as the
+default:
+
+```powershell
+# 1) Create a personal access token with "repo" scope:
+#    https://github.com/settings/tokens
+$env:GITHUB_TOKEN = "ghp_xxx"
+
+# 2) Run the helper. It will:
+#    - hash your local best_model.pt + class_catalog.json
+#    - create (or reuse) the release tag on GitHub
+#    - upload both files as release assets
+#    - rewrite config/model_release.json with the new tag/URLs/SHA256
+python scripts\publish_model_release.py `
+    --tag model-v2 `
+    --model rock_outputs\ml_backend\training\runs\<your_run_id>\best_model.pt `
+    --catalog rock_outputs\ml_backend\class_catalog.json
+
+# 3) Commit the updated manifest so users actually pick up the new model:
+git add config/model_release.json
+git commit -m "Publish model release model-v2"
+git push
+```
+
+After step 3, every fresh clone of the repo will auto-download the new
+model on first launch. Existing users with a different `best_model.pt`
+already on disk are *not* clobbered: the auto-download only triggers when
+the local file is missing or does not match the expected SHA256 in the
+manifest.
+
+You can dry-run the manifest update without publishing by passing
+`--no-upload`. That regenerates `config/model_release.json` from the
+local files only (useful when iterating).
