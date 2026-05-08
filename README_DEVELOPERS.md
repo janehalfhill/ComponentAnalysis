@@ -94,6 +94,58 @@ The in-app classifier training flow now uses a shared backend in `ml_backend_pip
 Use `rock_image_visualizer.py` as the canonical entrypoint.
 `app/rock_image_visualizer.py` is a compatibility wrapper that forwards to the root entrypoint.
 
+### Train from the in-repo CSV alone (no images required)
+
+The repo already ships `Particle_features.csv` (the VolcAshDB metadata: 11,808
+particles, 33 numerical descriptors per particle, 4 main-type labels). That is
+enough to train a tabular classifier end-to-end without the ~6,000 particle
+PNGs that the image+CSV path needs. This makes the repo fully self-trainable
+from a fresh clone.
+
+```powershell
+# Default 60-epoch run on the in-repo CSV
+.\.venv\Scripts\python.exe .\scripts\train_from_csv.py
+
+# Faster sanity run on CPU
+.\.venv\Scripts\python.exe .\scripts\train_from_csv.py --epochs 8 --batch-size 256 --cpu
+```
+
+Outputs land in `rock_outputs/ml_backend/training/runs/csv_run_<timestamp>/`:
+
+- `best_model.pt`        — trained tabular MLP checkpoint (self-contained:
+  feature columns, scaler stats, class names, temperature)
+- `metrics.json`         — per-epoch history, calibration (ECE + Brier),
+  confusion matrix, dataset summary
+- `split_manifest.json`  — which `sample_code`s went to train vs. val (no
+  cross-slide leakage)
+
+The script also updates `rock_outputs/ml_backend/training/latest_run.json`
+so the rest of the app picks up the new checkpoint automatically.
+
+Programmatic API equivalent:
+
+```python
+from pathlib import Path
+from component_analysis.ml import train_classifier_from_csv, predict_from_csv_features
+
+metrics = train_classifier_from_csv(
+    metadata_csv=Path("Particle_features.csv"),
+    run_dir=Path("rock_outputs/ml_backend/training/runs/csv_run_demo"),
+    epochs=60,
+)
+
+# Inference: pass either a numpy array (n, 33) or a DataFrame whose columns
+# include the names listed in the checkpoint's `feature_columns`.
+import pandas as pd
+df = pd.read_csv("Particle_features.csv", sep=";", header=2, dtype=str).head(10)
+out = predict_from_csv_features(
+    checkpoint_path=Path(metrics["checkpoint"]),
+    features=df,
+)
+print(out["predicted_class"], out["confidence"])
+```
+
+
 ### What changed
 
 - grouped train/val split by `sample_id` (prevents same-image leakage)
@@ -242,6 +294,172 @@ with psycopg.connect("postgresql://user:pass@localhost:5432/rocks") as conn:
                 row,
             )
 ```
+
+## Accuracy levers (training quality)
+
+The trainers expose several modern small-data quality flags. All are
+**opt-in** for back-compat, but the `scripts/train_from_csv.py` and
+`scripts/train_ensemble_csv.py` CLIs default the safest ones (EMA +
+cosine LR) ON.
+
+### Recipes
+
+**Quick win, low risk** (CSV trainer):
+
+```powershell
+python scripts\train_from_csv.py --epochs 100 --device cpu
+# Already turns on: EMA (decay=0.999), cosine LR with 3-epoch warmup,
+# soft-label rescue for mixed-confidence rows (no-op on the public CSV
+# but ready for richer label sets), longer default training (100 epochs
+# vs 60), 15-epoch early-stop patience.
+```
+
+**Full quality push** (CSV trainer):
+
+```powershell
+python scripts\train_from_csv.py `
+    --epochs 200 --batch-size 256 `
+    --label-smoothing 0.05 `
+    --lr-schedule cosine --warmup-epochs 5 `
+    --device cuda
+```
+
+**K-seed ensemble** (CSV trainer):
+
+```powershell
+python scripts\train_ensemble_csv.py --members 5 --epochs 100 --device cpu
+```
+
+The ensemble averages softmax probabilities from K independently-trained
+models. Use 5-7 seeds for the best diversity-vs-cost trade-off.
+
+### Per-flag reference
+
+| Flag (CSV CLI) | Effect | Default | When to turn off |
+|---|---|---|---|
+| `--device {auto,cpu,cuda}` | Compute device. `cuda` errors out if no GPU. | `auto` | Never |
+| `--no-ema` | Disable exponential moving average of weights. | EMA on (decay=0.999) | Almost never; EMA is virtually free quality |
+| `--ema-decay 0.999` | EMA decay rate; higher = slower-moving shadow weights | `0.999` | Try `0.9995` for very long runs |
+| `--lr-schedule {cosine,plateau}` | LR schedule | `cosine` | `plateau` only for very short runs (≤20 epochs) |
+| `--warmup-epochs 3` | Linear warmup before cosine decay | `3` | Set to `0` for very short runs |
+| `--label-smoothing 0.0` | Smooth one-hot targets toward uniform | `0.0` | Try `0.05`-`0.1` for noisy labels |
+| `--no-soft-labels` | Drop mixed-confidence rows (legacy) | rescue on | Match old behavior bit-for-bit |
+
+### Image-hybrid trainer flags (programmatic)
+
+The image+CSV hybrid trainer (`train_classifier_from_dataset`) exposes
+the same EMA/cosine flags plus image-specific ones:
+
+| Param | Effect | Default | Notes |
+|---|---|---|---|
+| `device="auto"` | `cpu`, `cuda`, or `auto` | `auto` | |
+| `use_ema=True` / `ema_decay=0.999` | EMA on weights + buffers | on | |
+| `lr_schedule="plateau"` | `cosine` available | `plateau` | Image trainer kept legacy default until you opt in |
+| `mixup_alpha=0.0` | MixUp blending strength | off | Try `0.2` for more regularization |
+| `use_randaugment=False` | RandAugment in train transforms | off | `True` + `randaugment_magnitude=9` for stronger aug |
+| `label_smoothing=0.0` | Soften one-hot targets | off | Try `0.05` |
+
+### Test-Time Augmentation (TTA, image inference)
+
+`predict_classes_from_checkpoint(..., tta_n=4)` runs each grain crop
+through the model 4 times (identity + horizontal flip + 90° + 270°
+rotations) and averages the softmax probabilities. Almost always +1-3
+macro-F1 points at the cost of `tta_n`x inference time. Set `tta_n=8`
+to add vertical flip + 180° rotation + flipped 90°/270° for the
+maximum smoothing.
+
+### Ensembling (CSV)
+
+```python
+from component_analysis.ml.ensemble import load_ensemble, predict_ensemble_csv
+
+ens = load_ensemble("rock_outputs/ml_backend/training/runs/csv_ensemble_<id>")
+probs = predict_ensemble_csv(ens, X_standardized, use_temperature=True)
+```
+
+**Honest caveat:** for a meaningful ensemble accuracy comparison, all
+members should validate on the **same** held-out split. The ensemble
+script trains each member with a different seed, which also changes the
+sample-grouped train/val split in the current pipeline. To measure
+ensemble lift cleanly, hold out a fixed test set up front and evaluate
+each member + the ensemble on that fixed set.
+
+## Modern model artifact format (safetensors + JSON sidecars)
+
+As of schema v2 the trained models ship as a **directory of small files**
+instead of a single `best_model.pt` pickle. This is the same layout that
+Hugging Face / Mistral / Llama use, and it gives us:
+
+- **Safety**: weights are stored in `safetensors`, a tensor-only container
+  with no executable content. `torch.load` of a pickle would otherwise run
+  arbitrary code from the file (CVE-class risk; this is exactly why
+  `torch.load(weights_only=True)` is now the PyTorch default).
+- **Inspectability**: every config / preprocessor stat / class label /
+  calibration value is plain JSON. You can `git diff` it, open it in any
+  language, and verify it without executing anything.
+- **Cross-framework**: tabular models also ship a `model.onnx` so they can
+  run in ONNX Runtime, on the web, on mobile, or in any non-PyTorch service
+  with no PyTorch installed.
+- **Deduplicable on a CDN**: small JSON files cache cheaply; only the
+  ~45 MB `model.safetensors` is large.
+
+### Directory layout
+
+Each training run writes:
+
+```text
+runs/<run_id>/
+  model.safetensors        weights only (safe, mmap, zero-copy load)
+  config.json              architecture hyper-parameters
+  preprocessor.json        feature columns + scaler stats + image normalize stats
+  classes.json             label index -> name (and crystal subtype names for hybrid)
+  calibration.json         temperature scaling + default confidence threshold
+  training_config.json     reproducibility (seed, lr, batch_size, dataset hash, ...)
+  metrics.json             per-epoch history, confusion matrix, ECE/Brier
+  model_card.md            human-readable description (data, intended use)
+  split_manifest.json      sample_codes per train/val/holdout (no leakage proof)
+  model.onnx               (tabular only) cross-framework export
+  best_model.pt            DEPRECATED legacy pickle, kept for back-compat
+```
+
+### Loading a model
+
+```python
+from component_analysis.ml.artifact import load_tabular_mlp, load_hybrid_resnet
+
+# Auto-detects modern dir vs legacy .pt:
+art = load_tabular_mlp("rock_outputs/ml_backend/training/runs/csv_run_20260508_125603")
+# or:
+art = load_tabular_mlp("rock_outputs/.../best_model.pt")
+
+art.model.eval()
+print(art.classes, art.calibration["temperature_main"])
+```
+
+The high-level `predict_from_csv_features` and `predict_classes_from_checkpoint`
+functions accept both forms transparently.
+
+### Converting a legacy `best_model.pt`
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\convert_legacy_checkpoint.py `
+    --checkpoint .\rock_outputs\ml_backend\training\runs\external_run_20260317_163012\best_model.pt
+```
+
+The converter reads the pickle, writes the modern layout into the same
+folder (`model.safetensors`, `config.json`, ...), and leaves the original
+`.pt` untouched. The conversion is byte-identical at the tensor level
+(verified by `tests/test_artifact_io.py` and
+`scripts/_verify_safetensors_equivalence.py`).
+
+### Release manifest (`config/model_release.json`)
+
+Schema v2 supports a `files: [...]` array (multi-file model directory) and
+keeps the v1 single-file URL under `legacy_v1.*` as a fallback. The
+auto-fetcher (`component_analysis.ml.model_fetch.ensure_default_model`)
+prefers v2 when populated and gracefully falls back to v1, so existing
+users who already have the v1 release URL keep working through the
+transition.
 
 ## Publishing the default classifier model
 

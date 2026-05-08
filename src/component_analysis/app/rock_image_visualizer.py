@@ -168,12 +168,24 @@ def _is_minio_sync_enabled() -> bool:
         return _str2bool(explicit) if explicit is not None else False
 
 
+def _minio_integration_enabled() -> bool:
+    """Master switch: local MinIO autostart, browser, uploads, and sync bootstrap.
+
+    Default **off** so a normal install does not spawn MinIO or probe 127.0.0.1:9000.
+    Team / shared-storage workflows opt in with ``ROCK_ENABLE_MINIO=1``.
+    """
+    return _str2bool(os.getenv("ROCK_ENABLE_MINIO", "false"))
+
+
 def _get_minio_storage(*, _retries: int = 0):
     """Create and cache MinIO client; retry-tolerant for late server startup."""
 
     global _MINIO_CLIENT_CACHE, _MINIO_DISABLED_REASON
     if _MINIO_CLIENT_CACHE is not None:
         return _MINIO_CLIENT_CACHE
+    if not _minio_integration_enabled():
+        _MINIO_DISABLED_REASON = "MinIO integration disabled (set ROCK_ENABLE_MINIO=1 to enable)"
+        return None
     if MinIOStorage is None or load_minio_config is None:
         detail = f": {_MINIO_IMPORT_ERROR}" if _MINIO_IMPORT_ERROR else ""
         _MINIO_DISABLED_REASON = f"minio_storage import failed{detail}"
@@ -396,6 +408,8 @@ def _minio_bootstrap_settings() -> tuple[str, int, str, str]:
 
 
 def _maybe_start_local_minio() -> None:
+    if not _minio_integration_enabled():
+        return
     if not _str2bool(os.getenv("ROCK_MINIO_AUTOSTART", "true")):
         return
     host, port, access_key, secret_key = _minio_bootstrap_settings()
@@ -518,7 +532,7 @@ def _minio_console_url() -> str | None:
 
 
 def _open_minio_console(force: bool = False) -> bool:
-    if not force and not _str2bool(os.getenv("ROCK_MINIO_OPEN_BROWSER", "true")):
+    if not force and not _str2bool(os.getenv("ROCK_MINIO_OPEN_BROWSER", "false")):
         return False
     url = _minio_console_url()
     if not url:
@@ -744,7 +758,15 @@ def _bootstrap_minio_runtime() -> None:
         return
     _MINIO_STARTUP_DONE = True
 
-    # Always attempt local MinIO startup for UI availability, even if sync config is disabled.
+    if not _minio_integration_enabled():
+        # Still warm up ML assets (GitHub release fetch) without any MinIO I/O.
+        try:
+            _prefetch_ml_backend_assets()
+        except Exception as exc:
+            print(f"[model-fetch] ML asset warm-up skipped: {exc}")
+        return
+
+    # MinIO opt-in: autostart / console only when ROCK_ENABLE_MINIO=1.
     _maybe_start_local_minio()
     _maybe_open_minio_console()
 

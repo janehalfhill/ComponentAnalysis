@@ -34,6 +34,12 @@ roifile>=2024.1.1
 fill-voids>=2.0.0
 tqdm>=4.66.0
 
+# model serialization (modern, safe-by-default; HF/Mistral/Llama layout)
+safetensors>=0.4
+# cross-framework export for the tabular model (web/mobile/no-torch inference)
+onnx>=1.15
+onnxruntime>=1.17
+
 # plotting
 matplotlib>=3.8.0
 PySide6>=6.7.0

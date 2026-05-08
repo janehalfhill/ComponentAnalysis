@@ -137,6 +137,84 @@ def _verify_sha256(path: Path, expected: str) -> bool:
         return False
 
 
+def _v2_files_from_manifest(manifest: dict) -> list[dict]:
+    """Return the list of files to download under the v2 layout, filtering
+    out entries with no URL (placeholders).
+    """
+    raw = manifest.get("files") or []
+    out: list[dict] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url", "")).strip()
+        name = str(item.get("name", "")).strip()
+        if not url or not name:
+            continue
+        out.append(
+            {
+                "name": name,
+                "url": url,
+                "sha256": str(item.get("sha256", "")).strip(),
+                "size_bytes": int(item.get("size_bytes", 0) or 0),
+            }
+        )
+    return out
+
+
+def _v2_files_already_satisfied(default_run_dir: Path, files: list[dict]) -> bool:
+    """All files exist locally and (when SHA known) hashes match."""
+    for f in files:
+        local = default_run_dir / f["name"]
+        if not local.exists():
+            return False
+        sha = f.get("sha256", "")
+        if sha and not _verify_sha256(local, sha):
+            return False
+    return True
+
+
+def _fetch_v2_artifact(
+    default_run_dir: Path,
+    files: list[dict],
+    *,
+    progress_cb: ProgressFn | None,
+) -> Path | None:
+    """Download a v2 model artifact (directory of files) and verify hashes.
+
+    Returns the model directory on success, or None on any failure.
+    """
+    default_run_dir.mkdir(parents=True, exist_ok=True)
+    n = max(1, len(files))
+    span = int(round(94.0 / n))
+    for idx, f in enumerate(files):
+        local = default_run_dir / f["name"]
+        sha = f.get("sha256", "")
+        if local.exists() and (not sha or _verify_sha256(local, sha)):
+            continue
+        ok = _download(
+            f["url"],
+            local,
+            progress_cb=progress_cb,
+            label=f["name"],
+            base_pct=2 + idx * span,
+            span_pct=span,
+        )
+        if not ok:
+            return None
+        if sha and not _verify_sha256(local, sha):
+            actual = _compute_sha256(local)
+            print(
+                f"[model-fetch] SHA256 mismatch for {f['name']}: "
+                f"expected {sha}, got {actual}. Removing."
+            )
+            try:
+                local.unlink()
+            except OSError:
+                pass
+            return None
+    return default_run_dir
+
+
 def ensure_default_model(
     output_root: Path,
     *,
@@ -146,12 +224,21 @@ def ensure_default_model(
 ) -> Path | None:
     """Make sure a usable default classifier checkpoint exists locally.
 
-    The function is idempotent and cheap on subsequent calls: if the file is
-    already present and (when known) matches the expected SHA256, no network
-    activity is performed.
+    Returns
+    -------
+    Path | None
+        - For a v2 (multi-file) release: the **model directory** (containing
+          ``model.safetensors`` + JSON sidecars).
+        - For a legacy v1 release: the **legacy ``best_model.pt`` file**.
+        - ``None`` if no model could be obtained.
 
-    Returns the local checkpoint path if a valid model is available, or
-    ``None`` if the download was skipped/failed and no model exists.
+    The artifact loaders (``component_analysis.ml.artifact.load_*``) accept
+    either form transparently, so callers do not need to branch on the
+    return type.
+
+    The function is idempotent and cheap on subsequent calls: if the
+    expected files are already present and (when known) match their SHA256,
+    no network activity is performed.
     """
     if not _autofetch_enabled():
         return None
@@ -172,10 +259,52 @@ def ensure_default_model(
         # clone without a manifest does not error out.
         return checkpoint_path if checkpoint_path.exists() else None
 
-    model_url = os.getenv("ROCK_MODEL_DOWNLOAD_URL") or str(manifest.get("model_url", "")).strip()
-    catalog_url = os.getenv("ROCK_CATALOG_DOWNLOAD_URL") or str(manifest.get("catalog_url", "")).strip()
-    expected_sha = str(manifest.get("model_sha256", "")).strip()
-    catalog_sha = str(manifest.get("catalog_sha256", "")).strip()
+    # Schema v2 (preferred): list of files. Falls through to v1 if empty.
+    v2_files = _v2_files_from_manifest(manifest)
+    if v2_files:
+        if not force and _v2_files_already_satisfied(default_run_dir, v2_files):
+            _refresh_latest_run_pointer(
+                latest_path=latest_path,
+                ml_root=ml_root,
+                default_run_dir=default_run_dir,
+                manifest=manifest,
+                checkpoint_repr=str(default_run_dir),
+            )
+            return default_run_dir
+        if progress_cb:
+            progress_cb(2, "Fetching default ML model directory (v2)...")
+        model_dir = _fetch_v2_artifact(
+            default_run_dir, v2_files, progress_cb=progress_cb
+        )
+        if model_dir is not None:
+            _refresh_latest_run_pointer(
+                latest_path=latest_path,
+                ml_root=ml_root,
+                default_run_dir=default_run_dir,
+                manifest=manifest,
+                checkpoint_repr=str(model_dir),
+            )
+            if progress_cb:
+                progress_cb(100, "Default ML model ready (v2 multi-file).")
+            return model_dir
+        # v2 fetch failed; fall through to v1 best-effort.
+
+    # Legacy v1 path. Either v2 was not configured or the v2 fetch failed.
+    legacy = manifest.get("legacy_v1") or {}
+    model_url = (
+        os.getenv("ROCK_MODEL_DOWNLOAD_URL")
+        or str(legacy.get("model_url", "") or manifest.get("model_url", "")).strip()
+    )
+    catalog_url = (
+        os.getenv("ROCK_CATALOG_DOWNLOAD_URL")
+        or str(legacy.get("catalog_url", "") or manifest.get("catalog_url", "")).strip()
+    )
+    expected_sha = str(
+        legacy.get("model_sha256", "") or manifest.get("model_sha256", "")
+    ).strip()
+    catalog_sha = str(
+        legacy.get("catalog_sha256", "") or manifest.get("catalog_sha256", "")
+    ).strip()
 
     # Treat any pre-existing checkpoint that matches the expected hash as
     # already-fetched. If the hash differs (e.g. user trained their own
@@ -238,36 +367,55 @@ def ensure_default_model(
                 except OSError:
                     pass
 
-    # Refresh latest_run.json so the rest of the app picks up this checkpoint
-    # automatically (the UI's "auto-detected" model field reads this file).
+    _refresh_latest_run_pointer(
+        latest_path=latest_path,
+        ml_root=ml_root,
+        default_run_dir=default_run_dir,
+        manifest=manifest,
+        checkpoint_repr=str(checkpoint_path),
+    )
+
+    if progress_cb:
+        progress_cb(100, "Default ML model ready.")
+    return checkpoint_path
+
+
+def _refresh_latest_run_pointer(
+    *,
+    latest_path: Path,
+    ml_root: Path,
+    default_run_dir: Path,
+    manifest: dict,
+    checkpoint_repr: str,
+) -> None:
+    """Write or refresh ``latest_run.json`` so the UI auto-detects the model.
+
+    Never clobbers a user's locally trained run pointer if it still exists on
+    disk — only updates when the existing pointer is missing or invalid.
+    """
     try:
         latest_payload = {
             "training_source": "default_release",
             "model_release_version": str(manifest.get("version", "")),
+            "model_release_schema": int(manifest.get("schema_version", 1)),
             "ml_root": str(ml_root),
             "run_dir": str(default_run_dir),
-            "metrics": {"checkpoint": str(checkpoint_path)},
+            "metrics": {"checkpoint": str(checkpoint_repr)},
             "timestamp": "default_release",
         }
         if not latest_path.exists():
             latest_path.parent.mkdir(parents=True, exist_ok=True)
             latest_path.write_text(json.dumps(latest_payload, indent=2), encoding="utf-8")
-        else:
-            # Only update the pointer if the existing latest_run.json points
-            # at a missing file (don't clobber a user's locally trained run).
-            try:
-                existing = json.loads(latest_path.read_text(encoding="utf-8"))
-                existing_ckpt = Path(str(existing.get("metrics", {}).get("checkpoint", "")))
-                if not existing_ckpt or not existing_ckpt.exists():
-                    latest_path.write_text(json.dumps(latest_payload, indent=2), encoding="utf-8")
-            except (OSError, json.JSONDecodeError):
+            return
+        try:
+            existing = json.loads(latest_path.read_text(encoding="utf-8"))
+            existing_ckpt = Path(str(existing.get("metrics", {}).get("checkpoint", "")))
+            if not existing_ckpt or not existing_ckpt.exists():
                 latest_path.write_text(json.dumps(latest_payload, indent=2), encoding="utf-8")
+        except (OSError, json.JSONDecodeError):
+            latest_path.write_text(json.dumps(latest_payload, indent=2), encoding="utf-8")
     except OSError:
         pass
-
-    if progress_cb:
-        progress_cb(100, "Default ML model ready.")
-    return checkpoint_path
 
 
 __all__ = ["ensure_default_model", "DEFAULT_MANIFEST_PATH"]

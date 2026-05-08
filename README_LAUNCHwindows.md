@@ -132,6 +132,21 @@ python .\rock_image_visualizer.py --ui
 
 ## 11) What should happen on launch
 
+**MinIO (optional shared storage)** is **off by default**. The app does not
+autostart a local MinIO server, open the MinIO console, or wait on port 9000.
+Local classification and training use files under `rock_outputs\` and the
+published GitHub model release as usual.
+
+To turn MinIO back on (team setup with `config\minio.local.json`):
+
+```powershell
+$env:ROCK_ENABLE_MINIO = "1"
+# optional extras (after enabling):
+# $env:ROCK_MINIO_AUTOSTART = "1"   # start local minio if not running (default when enabled)
+# $env:ROCK_MINIO_OPEN_BROWSER = "1"  # open the web console on launch
+python .\rock_image_visualizer.py --ui
+```
+
 On first launch (fresh PC, no model yet), the app:
 
 - automatically downloads the published default classifier from
@@ -143,10 +158,10 @@ On first launch (fresh PC, no model yet), the app:
   the **Model (optional)** field in the UI shows **(auto-detected)** with
   no manual configuration needed
 
-When `config\minio.local.json` is also valid (team setup), the app additionally:
+When ``ROCK_ENABLE_MINIO=1`` and `config\minio.local.json` is valid (team setup), the app additionally:
 
-- starts local MinIO automatically if needed
-- opens the MinIO browser UI automatically
+- starts local MinIO automatically if needed (unless `ROCK_MINIO_AUTOSTART=0`)
+- can open the MinIO browser UI if `ROCK_MINIO_OPEN_BROWSER=1`
 - prefers a model published to MinIO over the default GitHub release
   (your team's freshly trained model wins)
 - uploads ML backend shared artifacts during training/classification flows
