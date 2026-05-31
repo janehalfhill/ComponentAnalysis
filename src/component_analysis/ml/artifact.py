@@ -159,6 +159,7 @@ def save_tabular_mlp(
     dropout: float,
     temperature_main: float,
     confidence_threshold: float,
+    per_class_thresholds: dict[str, float] | None = None,
     metrics: dict | None = None,
     training_config: dict | None = None,
     model_card_extra: str = "",
@@ -212,13 +213,15 @@ def save_tabular_mlp(
         run_dir / ARTIFACT_FILENAMES["classes"],
         {"classes": list(classes)},
     )
-    _write_json(
-        run_dir / ARTIFACT_FILENAMES["calibration"],
-        {
-            "temperature_main": float(temperature_main),
-            "confidence_threshold": float(confidence_threshold),
-        },
-    )
+    cal_payload_tab: dict[str, Any] = {
+        "temperature_main": float(temperature_main),
+        "confidence_threshold": float(confidence_threshold),
+    }
+    if per_class_thresholds:
+        cal_payload_tab["per_class_thresholds"] = {
+            str(k): float(v) for k, v in dict(per_class_thresholds).items()
+        }
+    _write_json(run_dir / ARTIFACT_FILENAMES["calibration"], cal_payload_tab)
     if training_config is not None:
         _write_json(run_dir / ARTIFACT_FILENAMES["training_config"], dict(training_config))
     if metrics is not None:
@@ -319,6 +322,8 @@ def save_hybrid_resnet(
     hybrid_model: bool,
     temperature_main: float,
     confidence_threshold: float,
+    temperature_crystal: float = 1.0,
+    per_class_thresholds: dict[str, float] | None = None,
     metrics: dict | None = None,
     training_config: dict | None = None,
     extra_state: dict | None = None,
@@ -380,13 +385,16 @@ def save_hybrid_resnet(
             "crystal_subtype_classes": list(crystal_subtype_classes),
         },
     )
-    _write_json(
-        run_dir / ARTIFACT_FILENAMES["calibration"],
-        {
-            "temperature_main": float(temperature_main),
-            "confidence_threshold": float(confidence_threshold),
-        },
-    )
+    cal_payload_hyb: dict[str, Any] = {
+        "temperature_main": float(temperature_main),
+        "temperature_crystal": float(temperature_crystal),
+        "confidence_threshold": float(confidence_threshold),
+    }
+    if per_class_thresholds:
+        cal_payload_hyb["per_class_thresholds"] = {
+            str(k): float(v) for k, v in dict(per_class_thresholds).items()
+        }
+    _write_json(run_dir / ARTIFACT_FILENAMES["calibration"], cal_payload_hyb)
     if training_config is not None:
         _write_json(run_dir / ARTIFACT_FILENAMES["training_config"], dict(training_config))
     if metrics is not None:

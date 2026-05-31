@@ -88,11 +88,72 @@ For each sample in `rock_outputs/<sample_id>/`, the pipeline stores:
 - `build_geologist_dataset.py` currently recreates `geology_dataset/unlabeled/` on each run.
 - Prefer backward-compatible changes to output file naming because downstream review steps rely on it.
 
-## ML Backend Training (v1)
+## ML Backend Architecture
 
-The in-app classifier training flow now uses a shared backend in `ml_backend_pipeline.py`.
-Use `rock_image_visualizer.py` as the canonical entrypoint.
-`app/rock_image_visualizer.py` is a compatibility wrapper that forwards to the root entrypoint.
+The ML stack now lives in `src/component_analysis/ml/` and is split into a
+small **core** of focused modules plus thin high-level wrappers:
+
+```
+src/component_analysis/ml/
+├── core/
+│   ├── config.py         TrainingConfig / OptimConfig / LossConfig dataclasses
+│   ├── losses.py         soft-CE, focal-CE, label smoothing, class weights
+│   ├── metrics.py        confusion, F1, ECE, Brier, reliability bins
+│   ├── calibration.py    temperature scaling + per-class threshold tuning
+│   ├── splits.py         sample-grouped train/val/holdout + group K-fold
+│   ├── models.py         build_tabular_mlp / build_hybrid_resnet18
+│   ├── data.py           image transforms, GrainImageDataset, TabularTensorDataset
+│   ├── trainer.py        unified Trainer for tabular + image
+│   └── predictor.py      TabularPredictor / HybridPredictor (single + ensemble + TTA)
+├── artifact.py           safetensors + JSON sidecars + ONNX export
+├── ensemble.py           K-seed CSV ensemble training + inference
+├── training_utils.py     ModelEMA, cosine LR schedule, mixup helper
+├── interpretability.py   Grad-CAM + saliency map utilities
+├── model_fetch.py        download/cache the default released model
+└── backend_pipeline.py   high-level entry points (delegate to core/)
+```
+
+The entry-point functions (`train_classifier_from_csv`,
+`train_classifier_from_dataset`, `predict_from_csv_features`,
+`predict_classes_from_checkpoint`) keep their public signatures, so the
+Qt UI and existing scripts continue to work unchanged. Internally they
+now delegate the training loop, calibration, threshold tuning, and
+evaluation metrics to the modules under `core/`. New code should target
+the `core/` API directly:
+
+```python
+from component_analysis.ml import (
+    HybridPredictor, TabularPredictor,                  # inference
+    fit_temperature, fit_per_class_thresholds,          # calibration
+    grouped_split, grouped_kfold,                       # honest validation
+    build_confusion, report_from_confusion,             # metrics
+)
+```
+
+### Per-class decision thresholds (no more inference-time hacks)
+
+Every newly trained model now writes a `per_class_thresholds` block into
+`calibration.json`. Those thresholds are tuned on the validation set to
+maximise macro-F1 and are picked up automatically by `TabularPredictor`,
+`HybridPredictor`, and `predict_classes_from_checkpoint`. The old
+hardcoded "free crystal rescue" heuristic has been removed — the
+principled, data-driven thresholds replace it.
+
+### Quick-look at any model: `scripts/evaluate.py`
+
+Score any trained model against a labeled CSV and get a markdown report,
+confusion matrix, and per-row predictions:
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\evaluate.py `
+    --model rock_outputs\ml_backend\training\runs\csv_run_20260317_163012 `
+    --csv .\Particle_features.csv
+```
+
+Output: `metrics.json`, `report.md`, `confusion_matrix.csv`, `predictions.csv`
+written next to the model.
+
+## ML Backend Training
 
 ### Train from the in-repo CSV alone (no images required)
 
@@ -145,6 +206,20 @@ out = predict_from_csv_features(
 print(out["predicted_class"], out["confidence"])
 ```
 
+
+### Train the image+morphology hybrid (when you do have the PNG crops)
+
+```powershell
+.\.venv\Scripts\python.exe .\scripts\train_image.py --device cuda --epochs 60
+
+# With the modern accuracy levers turned on:
+.\.venv\Scripts\python.exe .\scripts\train_image.py `
+    --use-randaugment --mixup-alpha 0.2 --label-smoothing 0.05 --epochs 80
+```
+
+Per-class decision thresholds are tuned on the validation set and
+written into `calibration.json` automatically — inference will pick them
+up without any extra flags.
 
 ### What changed
 

@@ -309,53 +309,17 @@ def _split_grouped(
 
 
 def _build_confusion(y_true: list[int], y_pred: list[int], n_classes: int) -> np.ndarray:
-    cm = np.zeros((n_classes, n_classes), dtype=np.int64)
-    for yt, yp in zip(y_true, y_pred):
-        if 0 <= yt < n_classes and 0 <= yp < n_classes:
-            cm[int(yt), int(yp)] += 1
-    return cm
+    """Backward-compatible wrapper over :func:`core.metrics.build_confusion`."""
+    from .core.metrics import build_confusion as _bc
+
+    return _bc(y_true, y_pred, int(n_classes))
 
 
 def _metrics_from_confusion(cm: np.ndarray, class_names: list[str]) -> dict:
-    n_classes = int(cm.shape[0])
-    per_class: dict[str, dict[str, float | int]] = {}
-    f1s: list[float] = []
-    recalls: list[float] = []
-    supports: list[int] = []
-    total = int(np.sum(cm))
-    correct = int(np.trace(cm))
-    for i in range(n_classes):
-        tp = int(cm[i, i])
-        fp = int(np.sum(cm[:, i]) - tp)
-        fn = int(np.sum(cm[i, :]) - tp)
-        support = int(np.sum(cm[i, :]))
-        precision = float(tp / max(1, tp + fp))
-        recall = float(tp / max(1, tp + fn))
-        f1 = float(2.0 * precision * recall / max(1e-12, precision + recall))
-        f1s.append(f1)
-        recalls.append(recall)
-        supports.append(support)
-        per_class[class_names[i]] = {
-            "precision": precision,
-            "recall": recall,
-            "f1": f1,
-            "support": support,
-        }
-    macro_f1 = float(np.mean(f1s)) if f1s else 0.0
-    weighted_f1 = float(
-        np.sum(np.asarray(f1s, dtype=np.float64) * np.asarray(supports, dtype=np.float64))
-        / max(1.0, float(np.sum(supports)))
-    )
-    balanced_acc = float(np.mean(recalls)) if recalls else 0.0
-    accuracy = float(correct / max(1, total))
-    return {
-        "accuracy": accuracy,
-        "macro_f1": macro_f1,
-        "weighted_f1": weighted_f1,
-        "balanced_accuracy": balanced_acc,
-        "per_class": per_class,
-        "confusion_matrix": cm.tolist(),
-    }
+    """Backward-compatible wrapper over :func:`core.metrics.report_from_confusion`."""
+    from .core.metrics import report_from_confusion as _rfc
+
+    return _rfc(np.asarray(cm), list(class_names)).as_dict()
 
 
 def build_ml_dataset_from_classifications(
@@ -1695,50 +1659,46 @@ def train_classifier_from_dataset(
     final_val_metrics = _eval(val_loader)
     holdout_metrics = _eval(holdout_loader) if holdout_loader is not None else None
 
-    def _ece_brier(targets: list[int], probs: np.ndarray, n_bins: int = 15) -> tuple[float, float]:
-        if probs.size == 0 or not targets:
-            return 0.0, 0.0
-        y = np.asarray(targets, dtype=np.int64)
-        conf = np.max(probs, axis=1)
-        pred = np.argmax(probs, axis=1)
-        correct = (pred == y).astype(np.float64)
-        ece = 0.0
-        for b in range(n_bins):
-            lo = b / n_bins
-            hi = (b + 1) / n_bins
-            m = (conf >= lo) & (conf < hi) if b < (n_bins - 1) else (conf >= lo) & (conf <= hi)
-            if np.any(m):
-                ece += float(np.mean(m) * abs(np.mean(correct[m]) - np.mean(conf[m])))
-        onehot = np.eye(len(classes), dtype=np.float64)[y]
-        brier = float(np.mean(np.sum((probs - onehot) ** 2, axis=1)))
-        return float(ece), float(brier)
-
     val_targets = [int(x) for x in final_val_metrics.pop("raw_targets", [])]
     val_probs_raw = np.asarray(final_val_metrics.pop("raw_probabilities", []), dtype=np.float64)
-    temp_main = 1.0
-    ece_before, brier_before = _ece_brier(val_targets, val_probs_raw)
+
+    # Calibration + per-class threshold tuning: shared with the CSV trainer
+    # via ``component_analysis.ml.core``.
+    from .core.calibration import (
+        apply_temperature as _apply_temperature,
+        fit_per_class_thresholds as _fit_per_class_thresholds_image,
+        fit_temperature as _fit_temperature_image,
+    )
+    from .core.metrics import (
+        brier_score as _brier_score_image,
+        expected_calibration_error as _ece_image,
+    )
+
+    n_classes_image = len(classes)
+    ece_before = _ece_image(val_targets, val_probs_raw)
+    brier_before = _brier_score_image(val_targets, val_probs_raw, n_classes=n_classes_image)
     ece_after, brier_after = ece_before, brier_before
+    temp_main = 1.0
+    val_probs_cal_for_thresholds = val_probs_raw.astype(np.float32)
     if val_probs_raw.size and val_targets:
-        logits_raw = np.log(np.clip(val_probs_raw, 1e-8, 1.0))
-        logits_t = torch.as_tensor(logits_raw, dtype=torch.float32, device=device)
-        targets_t = torch.as_tensor(val_targets, dtype=torch.long, device=device)
-        temp_param = torch.nn.Parameter(torch.ones([], dtype=torch.float32, device=device))
-        opt_t = torch.optim.LBFGS([temp_param], lr=0.1, max_iter=50)
+        logits_raw = np.log(np.clip(val_probs_raw, 1e-8, 1.0)).astype(np.float32)
+        temp_main = float(_fit_temperature_image(logits_raw, val_targets))
+        val_probs_cal_for_thresholds = _apply_temperature(logits_raw, temp_main)
+        ece_after = _ece_image(val_targets, val_probs_cal_for_thresholds)
+        brier_after = _brier_score_image(
+            val_targets, val_probs_cal_for_thresholds, n_classes=n_classes_image
+        )
 
-        def _closure():
-            opt_t.zero_grad()
-            t = torch.clamp(temp_param, min=0.5, max=5.0)
-            loss = nn.functional.cross_entropy(logits_t / t, targets_t)
-            loss.backward()
-            return loss
-
-        try:
-            opt_t.step(_closure)
-            temp_main = float(torch.clamp(temp_param.detach(), min=0.5, max=5.0).item())
-            probs_cal = torch.softmax(logits_t / float(temp_main), dim=1).detach().cpu().numpy()
-            ece_after, brier_after = _ece_brier(val_targets, probs_cal)
-        except Exception:
-            temp_main = 1.0
+    per_class_thresholds_image: dict[str, float] = {}
+    if val_probs_cal_for_thresholds.size and val_targets:
+        per_class_thresholds_image = _fit_per_class_thresholds_image(
+            val_probs_cal_for_thresholds,
+            val_targets,
+            classes,
+            floor=max(0.30, min(0.95, float(confidence_threshold) - 0.10)),
+            grid=41,
+            review_class_index=0,
+        )
 
     best_ckpt["temperature_main"] = float(temp_main)
 
@@ -1799,6 +1759,9 @@ def train_classifier_from_dataset(
             "brier_before": float(brier_before),
             "brier_after": float(brier_after),
             "val_samples": int(len(val_targets)),
+            "per_class_thresholds": {
+                str(k): float(v) for k, v in per_class_thresholds_image.items()
+            },
         },
         "final_val_metrics": final_val_metrics,
         "holdout_metrics": holdout_metrics,
@@ -1862,6 +1825,7 @@ def train_classifier_from_dataset(
         hybrid_model=bool(use_hybrid),
         temperature_main=float(temp_main),
         confidence_threshold=float(confidence_threshold),
+        per_class_thresholds=per_class_thresholds_image,
         metrics=metrics,
         training_config=training_config_payload,
         write_legacy_pt=True,
@@ -1996,19 +1960,24 @@ def predict_classes_from_checkpoint(
         if confidence_threshold is not None
         else float(artifact.calibration.get("confidence_threshold", 0.65))
     )
-    # Per-class thresholds: minority/hard classes need a lower bar to actually
-    # surface a prediction. Free crystal is systematically under-predicted
-    # because it is a smaller class and has intra-class variability
-    # (dark pyroxene vs. clear plagioclase), so we accept slightly lower
-    # confidences before sending to review.
-    per_class_threshold_overrides = {
-        "free crystal": max(0.45, threshold - 0.15),
-        "altered material": max(0.50, threshold - 0.10),
-    }
+    # Per-class thresholds. The principled source of truth is the
+    # ``per_class_thresholds`` block written by training: those values are
+    # tuned on the validation set to maximise macro-F1 directly. If a
+    # checkpoint pre-dates that feature, fall back to the global threshold.
+    learned_thresholds_raw = (
+        artifact.calibration.get("per_class_thresholds")
+        if isinstance(artifact.calibration, dict)
+        else None
+    )
+    learned_thresholds: dict[str, float] = (
+        {str(k).strip().lower(): float(v) for k, v in dict(learned_thresholds_raw).items()}
+        if isinstance(learned_thresholds_raw, dict)
+        else {}
+    )
     per_class_threshold: dict[int, float] = {}
     for i, name in enumerate(model_classes):
         key = str(name).strip().lower()
-        per_class_threshold[i] = float(per_class_threshold_overrides.get(key, threshold))
+        per_class_threshold[i] = float(learned_thresholds.get(key, threshold))
     catalog_map = {str(n).strip().lower(): i for i, n in enumerate(class_catalog_names)}
     normalize_mean = np.array(
         artifact.preprocessor.get("normalize_mean", DEFAULT_MEAN), dtype=np.float32
@@ -2109,33 +2078,16 @@ def predict_classes_from_checkpoint(
                 prob = prob_acc / float(tta_views)
                 prob_crystal = prob_crystal_acc / float(tta_views)
             conf, idx = torch.max(prob, dim=1)
-        prob_np = prob.cpu().numpy()
-        try:
-            free_idx = next(
-                i for i, n in enumerate(model_classes) if str(n).strip().lower() == "free crystal"
-            )
-        except StopIteration:
-            free_idx = -1
-        free_threshold = float(per_class_threshold.get(free_idx, threshold)) if free_idx >= 0 else threshold
+        # Per-class threshold gating: the top class must clear its own
+        # learned threshold; otherwise the grain is routed to review.
+        # No more inference-time rescue heuristics — the thresholds were
+        # already chosen on validation to maximise macro-F1.
         for bi, (li, pidx, cf) in enumerate(zip(batch_labels, idx.cpu().numpy(), conf.cpu().numpy())):
             cf_val = float(cf)
             pidx_i = int(pidx)
             cls_name = model_classes[pidx_i]
             cid = int(catalog_map.get(cls_name, 0))
             cls_threshold = float(per_class_threshold.get(pidx_i, threshold))
-            # Free-crystal rescue: if top prediction fails its own threshold,
-            # or if free crystal is nearly as confident as the winner, prefer it
-            # (this class is systematically under-predicted).
-            if free_idx >= 0 and pidx_i != free_idx:
-                free_prob = float(prob_np[bi, free_idx])
-                top_failed = cf_val < cls_threshold
-                very_close = free_prob >= 0.90 * cf_val
-                if free_prob >= free_threshold and (top_failed or very_close):
-                    pidx_i = free_idx
-                    cf_val = free_prob
-                    cls_name = model_classes[pidx_i]
-                    cid = int(catalog_map.get(cls_name, 0))
-                    cls_threshold = free_threshold
             if cf_val < cls_threshold:
                 cid = 0
                 needs_review_labels.append(int(li))
@@ -2202,6 +2154,10 @@ def predict_classes_from_checkpoint(
         "confidences_by_label": confidences,
         "crystal_subtype_suggestions": subtype_suggestions,
         "confidence_threshold": float(threshold),
+        "per_class_thresholds": {
+            model_classes[i]: float(per_class_threshold[i])
+            for i in range(len(model_classes))
+        },
         "needs_review_labels": needs_review_labels,
         "confidence_histogram": hist,
         "grain_classes": grain_classes,
@@ -2480,7 +2436,7 @@ def build_csv_dataset_from_volcash(
     }
 
 
-def train_classifier_from_csv(
+def train_classifier_from_csv(  # noqa: PLR0915 - thin orchestrator over core
     metadata_csv: Path,
     run_dir: Path,
     *,
@@ -2510,30 +2466,50 @@ def train_classifier_from_csv(
     warmup_epochs: int = 3,
     min_lr_ratio: float = 0.01,
     label_smoothing: float = 0.0,
+    fit_per_class_thresholds: bool = True,
 ) -> dict:
     """Train a tabular classifier from the VolcAsh ``Particle_features.csv`` alone.
-
-    No particle images are required. The repo CSV at
-    ``Particle_features.csv`` already contains the 33 morphological / textural
-    / color descriptors and the 4 main-type label columns, so this gives a
-    fully self-contained, reproducible training run.
 
     The split is grouped by ``sample_code`` (so particles from the same
     physical slide never appear in both train and val), the loss is
     class-weighted, and probabilities are temperature-calibrated on the
-    validation split. The resulting checkpoint is self-contained: feature
-    columns, scaler stats, class names, MLP arch, and temperature are all
-    persisted to ``best_model.pt``.
+    validation split. Per-class decision thresholds are tuned on val so
+    inference doesn't need any hard-coded class-specific bumps. The
+    resulting artifact directory contains ``model.safetensors`` plus all
+    JSON sidecars needed for stand-alone inference.
+
+    This function is now a thin orchestrator over the modular
+    ``component_analysis.ml.core`` package — the heavy lifting (training
+    loop, calibration, threshold tuning) lives there.
     """
     try:
         import torch
-        import torch.nn as nn
         from torch.utils.data import DataLoader, TensorDataset, WeightedRandomSampler
     except Exception as exc:
         raise RuntimeError(
             "Tabular training backend requires torch. "
             "Install torch + torchvision before training."
         ) from exc
+
+    from .core.calibration import (
+        apply_temperature,
+        fit_per_class_thresholds as _fit_per_class_thresholds,
+        fit_temperature,
+    )
+    from .core.losses import (
+        ModelEMA,
+        class_weights_from_counts,
+        cosine_schedule_with_warmup,
+        soft_cross_entropy,
+    )
+    from .core.metrics import (
+        brier_score,
+        build_confusion,
+        expected_calibration_error,
+        report_from_confusion,
+    )
+    from .core.models import build_tabular_mlp
+    from .core.splits import grouped_split
 
     def _notify(pct: int, msg: str) -> None:
         if progress_cb:
@@ -2548,7 +2524,6 @@ def train_classifier_from_csv(
     run_dir.mkdir(parents=True, exist_ok=True)
 
     def _ds_cb(pct: int, msg: str) -> None:
-        # Stage 1 (CSV load + label resolution): map 0..100 -> 0..15
         _notify(int(round(0.15 * pct)), msg)
 
     dataset = build_csv_dataset_from_volcash(
@@ -2565,8 +2540,7 @@ def train_classifier_from_csv(
     X_all: np.ndarray = dataset["X"]
     y_all: np.ndarray = dataset["y"]
     Y_soft_all: np.ndarray = dataset.get(
-        "Y_soft",
-        np.eye(len(classes), dtype=np.float32)[y_all],
+        "Y_soft", np.eye(len(classes), dtype=np.float32)[y_all]
     )
     sample_ids: list[str] = list(dataset["sample_ids"])
 
@@ -2589,9 +2563,16 @@ def train_classifier_from_csv(
             )
         )
 
-    train_records, val_records, _holdout, split_meta = _split_grouped(
-        records=records, val_ratio=float(val_ratio), seed=int(seed)
+    csv_split = grouped_split(
+        records,
+        group_key=lambda r: r.sample_id,
+        row_key=lambda r: int(r.label_id),
+        val_ratio=float(val_ratio),
+        seed=int(seed),
     )
+    train_records = csv_split.train
+    val_records = csv_split.val
+    split_meta = csv_split.to_meta()
     if not train_records or not val_records:
         raise RuntimeError("Grouped split produced an empty train or val set.")
 
@@ -2626,11 +2607,10 @@ def train_classifier_from_csv(
     train_class_counts = np.zeros(len(classes), dtype=np.int64)
     for yi in y_train:
         train_class_counts[int(yi)] += 1
-    class_weights_np = 1.0 / np.maximum(train_class_counts.astype(np.float64), 1.0)
-    class_weights_np = class_weights_np / max(1e-12, np.mean(class_weights_np))
-    # Floor weights so heavily represented classes (lithic, altered) aren't crushed.
-    class_weights_np = np.maximum(class_weights_np, 0.35)
-    class_weights_np = class_weights_np / max(1e-12, np.mean(class_weights_np))
+    class_weights_np = np.asarray(
+        class_weights_from_counts(train_class_counts.tolist(), floor=0.35),
+        dtype=np.float64,
+    )
 
     requested_device = str(device).strip().lower()
     if requested_device in {"cuda", "gpu"}:
@@ -2672,39 +2652,12 @@ def train_classifier_from_csv(
     )
     val_loader = DataLoader(val_ds, batch_size=int(batch_size), shuffle=False, num_workers=0)
 
-    class _TabularMLP(nn.Module):
-        def __init__(self, in_dim: int, hidden: tuple[int, ...], n_classes: int, p_drop: float):
-            super().__init__()
-            layers: list[nn.Module] = []
-            prev = int(in_dim)
-            for h in hidden:
-                layers.extend(
-                    [
-                        nn.Linear(prev, int(h)),
-                        nn.BatchNorm1d(int(h)),
-                        nn.ReLU(inplace=True),
-                        nn.Dropout(float(p_drop)),
-                    ]
-                )
-                prev = int(h)
-            self.body = nn.Sequential(*layers)
-            self.head = nn.Linear(prev, int(n_classes))
-
-        def forward(self, x: "torch.Tensor") -> "torch.Tensor":
-            return self.head(self.body(x))
-
-    model = _TabularMLP(
-        in_dim=X_train.shape[1],
-        hidden=tuple(int(h) for h in hidden_sizes),
-        n_classes=len(classes),
-        p_drop=float(dropout),
+    model = build_tabular_mlp(
+        in_dim=int(X_train.shape[1]),
+        hidden_sizes=[int(h) for h in hidden_sizes],
+        dropout=float(dropout),
+        num_classes=int(len(classes)),
     ).to(torch_device)
-
-    from .training_utils import (
-        ModelEMA,
-        cosine_schedule_with_warmup,
-        soft_cross_entropy,
-    )
 
     ema = ModelEMA(model, decay=float(ema_decay)) if use_ema else None
     if ema is not None:
@@ -2750,8 +2703,8 @@ def train_classifier_from_csv(
                 y_true.extend(yb.cpu().numpy().astype(int).tolist())
                 y_pred.extend(pred.cpu().numpy().astype(int).tolist())
                 probs_main.extend(torch.softmax(logits, dim=1).cpu().numpy().tolist())
-        cm = _build_confusion(y_true=y_true, y_pred=y_pred, n_classes=len(classes))
-        out = _metrics_from_confusion(cm=cm, class_names=classes)
+        cm = build_confusion(y_true=y_true, y_pred=y_pred, n_classes=len(classes))
+        out = report_from_confusion(cm, classes).as_dict()
         out["raw_probabilities"] = probs_main
         out["raw_targets"] = y_true
         return out
@@ -2861,48 +2814,30 @@ def train_classifier_from_csv(
     val_targets = [int(x) for x in final_val_metrics.pop("raw_targets", [])]
     val_probs_raw = np.asarray(final_val_metrics.pop("raw_probabilities", []), dtype=np.float64)
 
-    def _ece_brier(targets: list[int], probs: np.ndarray, n_bins: int = 15) -> tuple[float, float]:
-        if probs.size == 0 or not targets:
-            return 0.0, 0.0
-        y = np.asarray(targets, dtype=np.int64)
-        conf = np.max(probs, axis=1)
-        pred = np.argmax(probs, axis=1)
-        correct = (pred == y).astype(np.float64)
-        ece = 0.0
-        for b in range(n_bins):
-            lo = b / n_bins
-            hi = (b + 1) / n_bins
-            m = (conf >= lo) & (conf < hi) if b < (n_bins - 1) else (conf >= lo) & (conf <= hi)
-            if np.any(m):
-                ece += float(np.mean(m) * abs(np.mean(correct[m]) - np.mean(conf[m])))
-        onehot = np.eye(len(classes), dtype=np.float64)[y]
-        brier = float(np.mean(np.sum((probs - onehot) ** 2, axis=1)))
-        return float(ece), float(brier)
+    n_classes = len(classes)
+    ece_before = expected_calibration_error(val_targets, val_probs_raw)
+    brier_before = brier_score(val_targets, val_probs_raw, n_classes=n_classes)
+    ece_after, brier_after = ece_before, brier_before
 
     temp_main = 1.0
-    ece_before, brier_before = _ece_brier(val_targets, val_probs_raw)
-    ece_after, brier_after = ece_before, brier_before
+    probs_calibrated = val_probs_raw.astype(np.float32)
     if val_probs_raw.size and val_targets:
-        logits_raw = np.log(np.clip(val_probs_raw, 1e-8, 1.0))
-        logits_t = torch.as_tensor(logits_raw, dtype=torch.float32, device=torch_device)
-        targets_t = torch.as_tensor(val_targets, dtype=torch.long, device=torch_device)
-        temp_param = torch.nn.Parameter(torch.ones([], dtype=torch.float32, device=torch_device))
-        opt_t = torch.optim.LBFGS([temp_param], lr=0.1, max_iter=50)
+        logits_proxy = np.log(np.clip(val_probs_raw, 1e-8, 1.0)).astype(np.float32)
+        temp_main = float(fit_temperature(logits_proxy, val_targets))
+        probs_calibrated = apply_temperature(logits_proxy, temp_main)
+        ece_after = expected_calibration_error(val_targets, probs_calibrated)
+        brier_after = brier_score(val_targets, probs_calibrated, n_classes=n_classes)
 
-        def _closure():
-            opt_t.zero_grad()
-            t = torch.clamp(temp_param, min=0.5, max=5.0)
-            loss = nn.functional.cross_entropy(logits_t / t, targets_t)
-            loss.backward()
-            return loss
-
-        try:
-            opt_t.step(_closure)
-            temp_main = float(torch.clamp(temp_param.detach(), min=0.5, max=5.0).item())
-            probs_cal = torch.softmax(logits_t / float(temp_main), dim=1).detach().cpu().numpy()
-            ece_after, brier_after = _ece_brier(val_targets, probs_cal)
-        except Exception:
-            temp_main = 1.0
+    per_class_thresholds_dict: dict[str, float] = {}
+    if fit_per_class_thresholds and probs_calibrated.size and val_targets:
+        per_class_thresholds_dict = _fit_per_class_thresholds(
+            probs_calibrated,
+            val_targets,
+            classes,
+            floor=max(0.30, min(0.95, float(confidence_threshold) - 0.10)),
+            grid=41,
+            review_class_index=0,
+        )
 
     split_manifest = {
         "train_sample_ids": sorted({r.sample_id for r in train_records}),
@@ -2952,6 +2887,9 @@ def train_classifier_from_csv(
             "brier_before": float(brier_before),
             "brier_after": float(brier_after),
             "val_samples": int(len(val_targets)),
+            "per_class_thresholds": {
+                str(k): float(v) for k, v in per_class_thresholds_dict.items()
+            },
         },
         "final_val_metrics": final_val_metrics,
         "main_confusion_matrix_val": final_val_metrics.get("confusion_matrix", []),
@@ -3023,6 +2961,7 @@ def train_classifier_from_csv(
         dropout=float(dropout),
         temperature_main=float(temp_main),
         confidence_threshold=float(confidence_threshold),
+        per_class_thresholds=per_class_thresholds_dict,
         metrics=metrics,
         training_config=training_config_payload,
         write_legacy_pt=True,
@@ -3071,36 +3010,30 @@ def predict_from_csv_features(
 ) -> dict:
     """Run the tabular CSV-trained classifier on new feature rows.
 
-    ``checkpoint_path`` can be **either** a modern model directory (containing
-    ``model.safetensors`` + JSON sidecars) **or** a legacy ``best_model.pt``.
-    The loader auto-detects which one you handed it. Modern artifacts are
-    preferred — they are pickle-free (safe), inspectable, and load via
-    ``safetensors`` instead of ``torch.load``.
+    ``checkpoint_path`` can be a modern model directory (containing
+    ``model.safetensors`` + JSON sidecars), a legacy ``best_model.pt``,
+    or an ensemble directory (containing ``ensemble.json``). The loader
+    auto-detects which one you handed it.
 
-    ``features`` can be a 2D array of shape (n, num_features) in the order
-    declared by the checkpoint's ``feature_columns``, or a pandas DataFrame
-    (columns are aligned by name to ``feature_columns``).
+    ``features`` can be a 2D array of shape (n, num_features) in the
+    order declared by the checkpoint's ``feature_columns``, or a pandas
+    DataFrame (columns are aligned by name to ``feature_columns``).
+
+    If the artifact stores per-class decision thresholds in
+    ``calibration.json``, those are used; otherwise the global
+    ``confidence_threshold`` is the single decision boundary.
     """
     try:
-        import torch
+        import torch  # noqa: F401  (ensures torch is installed before predictor uses it)
     except ImportError as exc:
         raise RuntimeError("torch is required for tabular inference.") from exc
 
-    from .artifact import load_tabular_mlp as _load_tabular_mlp
+    from .core.predictor import TabularPredictor
 
-    artifact = _load_tabular_mlp(Path(checkpoint_path))
-    classes: list[str] = list(artifact.classes)
-    feat_cols: list[str] = list(artifact.preprocessor.get("feature_columns", []))
-    feat_mean = np.asarray(artifact.preprocessor.get("feature_mean", []), dtype=np.float32)
-    feat_std = np.asarray(artifact.preprocessor.get("feature_std", []), dtype=np.float32)
-    feat_std = np.where(feat_std <= 1e-8, 1.0, feat_std).astype(np.float32)
-    in_dim = int(artifact.config.get("in_dim", len(feat_cols)))
-    temperature_main = float(artifact.calibration.get("temperature_main", 1.0))
-    threshold = float(
-        confidence_threshold
-        if confidence_threshold is not None
-        else artifact.calibration.get("confidence_threshold", 0.65)
-    )
+    predictor = TabularPredictor.from_path(Path(checkpoint_path))
+    feat_cols = predictor.feature_columns
+    classes = predictor.classes
+    in_dim = int(len(feat_cols))
 
     if hasattr(features, "columns") and hasattr(features, "to_numpy"):
         df = features
@@ -3115,39 +3048,38 @@ def predict_from_csv_features(
         X_raw = np.asarray(features, dtype=np.float32)
         if X_raw.ndim == 1:
             X_raw = X_raw.reshape(1, -1)
-    if X_raw.shape[1] != in_dim:
+    if in_dim and X_raw.shape[1] != in_dim:
         raise RuntimeError(
             f"Feature width mismatch: expected {in_dim}, got {X_raw.shape[1]}."
         )
-    X = ((X_raw - feat_mean) / feat_std).astype(np.float32)
 
-    device = torch.device("cuda" if (use_gpu and torch.cuda.is_available()) else "cpu")
-    model = artifact.model.to(device)
-    model.eval()
+    # Optional per-call override of the default confidence threshold.
+    default_thr = (
+        float(confidence_threshold)
+        if confidence_threshold is not None
+        else predictor.confidence_threshold
+    )
 
-    with torch.no_grad():
-        x_t = torch.from_numpy(X).to(device)
-        logits = model(x_t)
-        t = max(0.5, min(5.0, float(temperature_main)))
-        probs_t = torch.softmax(logits / t, dim=1)
-        conf_t, idx_t = torch.max(probs_t, dim=1)
-    probs = probs_t.cpu().numpy()
-    pred_idx = idx_t.cpu().numpy().astype(int)
-    conf = conf_t.cpu().numpy().astype(float)
-    pred_class = [classes[int(i)] if 0 <= int(i) < len(classes) else "unknown" for i in pred_idx]
-    needs_review = [bool(c < threshold) for c in conf.tolist()]
+    batch = predictor.predict(X_raw)
+    # Re-derive ``needs_review`` against the per-call threshold if it was
+    # explicitly supplied (otherwise the predictor already applied per-class).
+    if confidence_threshold is not None:
+        needs_review = [bool(c < default_thr) for c in batch.confidence]
+    else:
+        needs_review = [not ok for ok in batch.threshold_passed]
 
     return {
         "checkpoint": str(checkpoint_path),
-        "artifact_dir": str(artifact.artifact_dir),
-        "artifact_source": artifact.source,
+        "artifact_dir": predictor.artifact_dir,
+        "artifact_source": predictor.artifact_source,
         "classes": classes,
         "feature_columns": feat_cols,
-        "predicted_class": pred_class,
-        "predicted_index": [int(i) for i in pred_idx.tolist()],
-        "confidence": [float(c) for c in conf.tolist()],
-        "probabilities": probs.astype(float).tolist(),
-        "temperature_main": float(temperature_main),
-        "confidence_threshold": float(threshold),
+        "predicted_class": batch.classes,
+        "predicted_index": batch.indices,
+        "confidence": batch.confidence,
+        "probabilities": batch.probs.astype(float).tolist(),
+        "temperature_main": float(predictor.temperature_main),
+        "confidence_threshold": float(default_thr),
+        "per_class_thresholds": predictor.per_class_thresholds,
         "needs_review": needs_review,
     }
